@@ -1,26 +1,17 @@
 # AGENTS.md — spec_agents
 
-<!-- planning:reading-order methodology=2026-09-16 — canonical body: planning/agent-task/agent-templates/agents-reading-order.md; do not hand-edit -->
-> **Fresh session?** The always-read list is three things: this file's own
-> operating sections, the sprint's spec (`.agent/tasks/<id>.md`), and the lens that
-> spec declares. That is all of it — kept under 30 KB deliberately
-> ([../planning/decisions/2026-09-thinking-space.md](../planning/decisions/2026-09-thinking-space.md)).
-> Everything else is read **by name, when you need it**: `docs/CURRENT_STATE.md` for
-> this repo's snapshot, [../planning/CURRENT.md](../planning/CURRENT.md) for live
-> stack state (a generated snapshot, not a document),
-> [../planning/v2-charter.md](../planning/v2-charter.md) as the architectural
-> tiebreak. The dev-loop contract is
-> [../planning/agent-task/README.md](../planning/agent-task/README.md): a sprint runs in a
-> worktree from a task spec (`files.touched`, `must-not-touch`, `budget:`), its verification
-> tier — chore / light / full — sets the ceremony, and `/sprint-close` gates the merge on the
-> verification doc **plus an independent review** — the final verdict is written by a party
-> that did not build the branch (R1,
-> [../planning/decisions/2026-09-harness-freeze.md](../planning/decisions/2026-09-harness-freeze.md)).
-> Budget breached, stalled, or a claim you cannot verify → abort to
-> `needs-rework` per [../planning/agent-task/RECOVERY.md](../planning/agent-task/RECOVERY.md).
-> **Drift discipline:** at session start and task close, run the
-> [drift-audit lens](../planning/agent-task/agent-templates/lenses/drift-audit.md) against
-> the docs you are about to trust or just touched. Fix drift first; never fake green.
+<!-- planning:reading-order methodology=2026-12-22 — canonical body: planning/agent-task/agent-templates/agents-reading-order.md; do not hand-edit -->
+> **Fresh session?** Work in this repo runs on the Forge kit (`../forge-v2`). A card lives in
+> `.claude/forge/board.toml`; the runner (Task Scheduler "Forge runner") builds one card per
+> worktree, `close.py` checks it and the gate merges it. A builder reads this file's operating
+> sections and its card, nothing more. Read the rest **by name, when you need it**:
+> `docs/CURRENT_STATE.md` for this repo's snapshot,
+> [../planning/CURRENT.md](../planning/CURRENT.md) for the line's state (generated),
+> [../planning/STANDING_FACTS.md](../planning/STANDING_FACTS.md) for the stack's rules.
+> The old harness is retired: no `.agent/tasks/` specs, no `agent-task new`, no `/sprint-close`,
+> and no asking which sprint. Python is `py -3.12 -X utf8`, never bare `python`. Tests run with
+> one pytest worker, and nothing starts while RAM is at 70% or more. A doc you find wrong is
+> fixed or reported, never worked around; never fake green.
 <!-- /planning:reading-order -->
 
 ---

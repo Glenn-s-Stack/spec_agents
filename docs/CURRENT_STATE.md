@@ -22,6 +22,10 @@ The branch line names the last commit that is NOT one of this block's own refres
 generated: 2026-10-24
 <!-- /generated:repo-facts -->
 
+## As of 2026-12-22 - AGENTS.md reading-order banner
+
+AGENTS.md carries the new reading-order block from planning 62eebdcc: the Forge kit (board, runner, close.py, gate) replaces the retired `.agent/tasks` harness; `py -3.12 -X utf8`, one pytest worker, nothing starts at 70% RAM. No code change; master at c9e9bd5 before this commit.
+
 ## As of 2026-11-17 - claude-fable-5-2 priced
 
 `PRICING_USD_PER_MTOK` gains `claude-fable-5-2` ($8/$40, cache write 10.00, read 0.20 flat; pricing
