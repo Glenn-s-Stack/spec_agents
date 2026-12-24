@@ -1,0 +1,7 @@
+# Filed by the driver 3035d71c 2026-12-23: the ship-ready standard's template card (wave 1, planning 94911a4c), on Glenn's
+# word 12-23 22:31 in chat 30828d70: 'add spec_agents to the runner list. delete it when ready.'
+goal = "a repo made from the template pins its shared library and actions by SHA under Glenn-s-Stack"
+opened = "2026-12-23"
+cards = [
+  "ship-sa-template-pins",
+]
