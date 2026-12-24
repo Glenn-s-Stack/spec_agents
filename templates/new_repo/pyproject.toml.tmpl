@@ -8,9 +8,10 @@ version = "0.1.0"
 description = "@@NAME@@ (new stack repo; replace this line)."
 requires-python = ">=3.12"
 dependencies = [
-    # Shared agent/adapter primitives, pinned to a release tag (stack rule XR-005).
-    # For local dev, override in the venv: `pip install -e ../spec_agents`.
-    "spec-agents @ git+https://github.com/picnc6uy/spec_agents@@@TAG@@",
+    # Shared agent/adapter primitives, pinned by the commit of @@TAG@@ under Glenn-s-Stack
+    # (ship-ready standard S5: a tag can move). For local dev, override in the venv:
+    # `pip install -e ../spec_agents`.
+    "spec-agents @ git+https://github.com/Glenn-s-Stack/spec_agents@@@SHA@@",
 ]
 
 [project.optional-dependencies]

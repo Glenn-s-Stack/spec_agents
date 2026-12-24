@@ -99,6 +99,23 @@ def current_tag() -> str:
     raise GenerateError("spec_agents has no vX.Y.Z tag to pin")
 
 
+def tag_commit(tag: str) -> str:
+    """The full commit SHA a tag of this repo points at: what a new repo pins, since a tag
+    can move (ship-ready standard S5, 2026-12-23)."""
+    try:
+        sha = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", f"{tag}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise GenerateError(f"cannot resolve {tag} to a commit: {exc}") from exc
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise GenerateError(f"{tag} resolved to {sha!r}, not a 40-hex commit")
+    return sha
+
+
 def _copy_lf(src: Path, dst: Path) -> None:
     """Copy bytes, folding CRLF to LF (a Windows checkout of planning may be CRLF)."""
     dst.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
@@ -150,6 +167,7 @@ def generate(
         if not needed.exists():
             raise GenerateError(f"missing {needed}; pass --planning / --forge")
     tag = current_tag()
+    sha = tag_commit(tag)
     env = tool_env()
     pre_commit = shutil.which("pre-commit", path=env["PATH"])
     if pre_commit is None:
@@ -164,7 +182,7 @@ def generate(
     try:
         work = tmp / name
         work.mkdir()
-        _render(work, name, pkg, tag, canon)
+        _render(work, name, pkg, tag, sha, canon)
         _run(["git", "init", "-q", "-b", "main"], work, env)
         _run([sys.executable, str(forge / "kit" / "install.py"), str(work)], work, env)
         _run(["git", "add", "-A"], work, env)
@@ -193,13 +211,14 @@ def generate(
     return target
 
 
-def _render(work: Path, name: str, pkg: str, tag: str, canon: Path) -> None:
+def _render(work: Path, name: str, pkg: str, tag: str, sha: str, canon: Path) -> None:
     """Write every file of the new repo into `work` (no git yet)."""
     reading_order = (canon / "agent-templates" / READING_ORDER).read_text(encoding="utf-8")
     tokens = {
         "@@NAME@@": name,
         "@@PKG@@": pkg,
         "@@TAG@@": tag,
+        "@@SHA@@": sha,
         "@@TODAY@@": date.today().isoformat(),
         "@@READING_ORDER@@": reading_order.strip("\n"),
     }

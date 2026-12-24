@@ -7,7 +7,7 @@ on:
     branches: ["**"]
 
 # Opt in to Node 24 ahead of GitHub's 2026-06-02 forced switch.
-# actions/checkout@v7 + actions/setup-python@v7 are Node-24 native
+# checkout v7 and setup-python v7 (pinned below by commit, ship-ready S6) are Node-24 native
 # (stack-tooling-1, 2026-09-10); the env var stays as a harmless belt-and-braces
 # and the planning conformance check still looks for it.
 # Documented at:
@@ -20,6 +20,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# ship-ready S6: the job token reads only; nothing here writes to the repo.
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Test
@@ -29,10 +33,10 @@ jobs:
         python-version: ["3.12"]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
