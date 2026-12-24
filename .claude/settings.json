@@ -1,0 +1,63 @@
+{
+  "permissions": {
+    "allow": [
+      "Read",
+      "Edit",
+      "Write",
+      "Glob",
+      "Grep",
+      "Bash(git status *)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git show *)",
+      "Bash(git rev-parse *)",
+      "Bash(git merge-base *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(git branch *)",
+      "Bash(git update-ref refs/heads/card/*)",
+      "Bash(git switch --detach *)",
+      "Bash(git merge --no-edit card/*)",
+      "Bash(git worktree list *)",
+      "Bash(py -3.12 -m pytest *)",
+      "Bash(py -3.12 .claude/kit/board.py *)",
+      "Bash(py -3.12 .claude/kit/close.py *)",
+      "Bash(py -3.12 .claude/kit/gate.py *)",
+      "Bash(py -3.12 .claude/kit/run_loop.py --brake *)",
+      "Bash(git merge --ff-only *)",
+      "Bash(ls *)"
+    ],
+    "deny": [
+      "PowerShell",
+      "Bash(git push *)",
+      "Bash(git reset --hard *)",
+      "Bash(git clean *)",
+      "WebFetch",
+      "WebSearch"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3.12 \"$CLAUDE_PROJECT_DIR/.claude/kit/guard.py\"",
+            "onFailure": "block",
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py -3.12 \"$CLAUDE_PROJECT_DIR/.claude/kit/check_settings.py\""
+          }
+        ]
+      }
+    ]
+  }
+}

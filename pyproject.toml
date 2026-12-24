@@ -43,6 +43,7 @@ pythonVersion = "3.12"
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = [".claude"]  # the Forge kit's own files, kept byte-equal to the kit (12-23)
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

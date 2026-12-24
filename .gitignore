@@ -16,3 +16,6 @@ venv/
 # Google service-account keys. `*-key.json` does NOT cover the default `service-account.json`
 # name (swarm queue Q-11, 2026-09-11).
 service-account*.json
+.claude/worktrees/
+.claude/forge/
+.claude/settings.before-forge.json

@@ -1,0 +1,83 @@
+# Forge v2 rules registry: at most 10 rules; a new rule retires an old one. tests/test_registry.py fails if an
+# enforcer ("file:function") or test named here is missing. rung (ADR 0007, strongest first): impossible, hook,
+# merge-gate, launch-gate, audit, prose. test = [blocks its case, allows a neighbour case].
+
+[[rule]]
+id = "no-api-key"
+rule = "No API key or CLAUDE_CODE_EFFORT_LEVEL is set in a command or in the session environment."
+rung = "hook"
+enforced_by = "kit/guard.py:check_no_api_key"
+test = ["tests/test_guard.py::test_no_api_key_blocks", "tests/test_guard.py::test_no_api_key_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "no-bare"
+rule = "No 'claude --bare' (it bills the API); 'claude -p' is allowed, as Max-plan unattended runs need it."
+rung = "hook"
+enforced_by = "kit/guard.py:check_no_bare"
+test = ["tests/test_guard.py::test_no_bare_blocks", "tests/test_guard.py::test_no_bare_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "stay-in-repo"
+rule = "File tools, cd, git -C, > redirects and the path arguments of rm, mv, cp, tee and curl -o stay inside the repo and its git worktrees (reads also ~/.claude/plans); a write to a path made from a variable is refused."
+rung = "hook"
+enforced_by = "kit/guard.py:check_stay_in_repo"
+test = ["tests/test_guard.py::test_stay_in_repo_blocks", "tests/test_guard.py::test_stay_in_repo_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "no-commit-on-main"
+rule = "No commit, merge, reset, pull or ref move on main from a command (update-ref, branch -f/-M/-D, checkout -B, a push or fetch refspec, a one-name branch -m/-M while HEAD is main); a mutating git verb is refused when git cannot say where HEAD is; only kit/close.py moves main."
+rung = "hook"
+enforced_by = "kit/guard.py:check_no_commit_on_main"
+test = ["tests/test_guard.py::test_no_commit_on_main_blocks", "tests/test_guard.py::test_no_commit_on_main_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "settings-valid"
+rule = "Settings files parse, every Tool( rule closes its bracket, and env sets no API key or effort level."
+rung = "launch-gate"
+enforced_by = "kit/check_settings.py:problems"
+test = ["tests/test_check_settings.py::test_settings_valid_blocks", "tests/test_check_settings.py::test_settings_valid_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "card-property"
+rule = "A card passes only if its property fails on base (with its tests) and passes on head, no test function or test file is gone on head (read from the diff, v0.6.43), and it imports from its own worktree."
+rung = "merge-gate"
+enforced_by = "kit/close.py:check_card"
+test = ["tests/test_close.py::test_card_property_blocks", "tests/test_close.py::test_card_property_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "green-gate-only"
+rule = "main moves only to a green gate's tested commit, only if main has not moved since the gate began, and a high-tier card (by its check record or its diff) only with an accepting review record, without blockers, of the commit the gate tested."
+rung = "merge-gate"
+enforced_by = "kit/close.py:merge"
+test = ["tests/test_gate.py::test_green_gate_only_blocks", "tests/test_gate.py::test_green_gate_only_allows_neighbour"]
+review_on = 2027-01-12
+
+[[rule]]
+id = "trust-boundary"
+rule = "Nobody writes .git/, .claude/ (except .claude/worktrees/) or CLAUDE.md through a tool call: not Write, Edit, a redirect, tee, cp, mv, rm, sed -i or inline -c code that names them; the kit scripts write there. Only the runner agent or the operator's own session runs close.py, gate.py, run_loop.py, install.py (by path or -m) and board.py add/move/sync; git update-ref touches refs/heads/card/* only; --git-dir and --work-tree do not hide a subcommand; an agent never runs git push, clean or reset --hard, whatever global options precede it; git diff|log|show|format-patch|shortlog take no --output or -o. Every caller runs .claude/kit's board, close, gate, run_loop and install scripts word for word as the settings allow them (`py -3.12 .claude/kit/<script> ...`, a command of its own: no cd, chain, pipe, redirect or other path), so the auto-mode classifier never judges a kit call (v0.2.8). A hook sees tool calls, not what a program an agent writes then runs: the gate's own measurement and the review stand behind it."
+rung = "hook"
+enforced_by = "kit/guard.py:check_trust_boundary"
+test = ["tests/test_guard.py::test_trust_boundary_blocks", "tests/test_guard.py::test_trust_boundary_allows_neighbour"]
+review_on = 2027-01-13
+
+[[rule]]
+id = "narrow-pytest"
+rule = "A builder's pytest call names 1 to forge.toml pytest_max_files (5) test files, or is a building card's done_when word for word. No shell command runs pytest with more than 1 xdist worker (-n 2 and up, -n auto, --numprocesses alike; 2 until v0.6.37, when two workers per builder were the measured RAM peaks of one pathfinder run): many builders share one 32 GB box with bad RAM pages (three 0x12B bugchecks 11-24..11-27). The gate's own suite runs as a subprocess, not a tool call, and keeps its -n (halved at 65% RAM since v0.6.28)."
+rung = "hook"
+enforced_by = "kit/guard.py:check_narrow_pytest"
+test = ["tests/test_guard.py::test_narrow_pytest_blocks", "tests/test_guard.py::test_narrow_pytest_allows_neighbour"]
+review_on = 2027-01-27
+
+[[rule]]
+id = "kit-size"
+rule = "Kit code (kit/**/*.py, .js, .toml) is at most 4,000 lines for the installed kit (what install.py copies) and 300 for the host files runner.py and install.py; tests are not counted. 800 -> 1,000 -> 1,500 on 2026-10-12 (Glenn), 2,000 on 2026-10-13 by the week review, 2,500 on 2026-10-15 (Glenn, after the K2 review: the 10 fixes put the kit at 2,052 and K2-6..9 were unbuilt); 3,000 on 2026-10-15 (Glenn, temporary for the day so K2 can close; to be revisited 2026-10-16 morning); 2,650 on 2026-10-15 evening (Glenn chose 2,500 at width 250; K4 with its 7-card addendum measured 2,605 at 250, so the cap is set just above it and K5 dedups toward 2,500); 3,000 on 2026-10-22 (Glenn, directly, for the K8 parallel runner at 2,640 used); 3,050 on 2026-11-20 (Glenn, \"1\" to the v0.6.14 kill-refund: main sat at exactly 3,000 and the 11 lines of the refund needed room); 3,100 on 2026-12-12 (kit v0.6.43, under the Fable first-pass review's actions 1 and 4 and inside the 3,050-3,150 range of forge-v2 call 1 that Glenn took by default: keep checked work +44, the diff check that retires the test count +4); 3,115 the same day for that work's review fixes (+12); 4,000 on 2026-12-16 (Glenn, directly: \"yes, raise the kit limit to 4000\", asked for kit v0.6.45). From then the test counts the installed Python as formatted, as this rule always said; it had counted lines as they stood, and folded lines hid 63 at v0.6.44. The two host files still count as they stand. The next raise is Glenn's, never a sprint's. Measured as ruff-formatted at line-length 250 (140 until K4-24): 2,178 -> 2,454 on 2026-10-15 was formatting, not growth."
+rung = "audit"
+enforced_by = "tests/test_registry.py:kit_lines"
+test = ["tests/test_registry.py::test_kit_size_blocks", "tests/test_registry.py::test_kit_within_budget", "tests/test_registry.py::test_host_budget_blocks_and_allows", "tests/test_registry.py::test_host_files_are_exactly_what_install_does_not_copy"]
+review_on = 2027-01-12

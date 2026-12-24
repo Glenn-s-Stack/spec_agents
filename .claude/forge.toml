@@ -1,0 +1,9 @@
+# spec_agents on the Forge line (driver 12-23, on Glenn's word 12-23 22:31 in chat 30828d70: "add spec_agents to the
+# runner list. delete it when ready."): only for the ship-ready standard's template card; taken off the runner list
+# again when its work is done.
+main = "master"
+tmp_root = "C:/pt/gates"
+full_cmd = 'py -3.12 -m pytest -q -p no:cacheprovider'
+count_cmd = 'py -3.12 -m pytest --collect-only -q -p no:cacheprovider'
+high_risk = [".claude/*", "pyproject.toml", "templates/*", "scripts/new_repo.py"]
+suite_timeout_min = 20
