@@ -108,6 +108,16 @@ def test_generated_repo_passes_its_own_gates_on_first_commit(tmp_path: Path) -> 
         assert mine == canonical.replace(b"\r\n", b"\n"), name
         assert b"\r" not in mine, name
 
+    # Nothing of the harness retired in October comes along.
+    assert not (repo / ".agent").exists()
+    for f in ("AGENTS.md", ".pre-commit-config.yaml"):
+        assert (
+            ".agent/tasks"
+            not in (repo / f)
+            .read_text(encoding="utf-8")
+            .split("<!-- /planning:reading-order -->")[-1]
+        ), f
+
     # The new repo's own gates.
     gates = [
         [tools["pre-commit"], "run", "--all-files"],

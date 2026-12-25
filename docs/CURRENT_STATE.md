@@ -22,6 +22,12 @@ The branch line names the last commit that is NOT one of this block's own refres
 generated: 2026-10-24
 <!-- /generated:repo-facts -->
 
+## As of 2026-12-25 - the retired harness is out of the new-app template
+
+`scripts/new_repo.py` no longer writes `.agent/` (task and verification templates, lenses), the `check_agent_task_spec.sh`
+script with its commit hook, or the "task spec first" text in AGENTS.md. The harness they served was frozen on 2026-10-11.
+A new app still gets the two drift scripts, the reading-order block and the Forge kit. The 2026-10-14 entry below is history.
+
 ## As of 2026-12-22 - AGENTS.md reading-order banner
 
 AGENTS.md carries the new reading-order block from planning 62eebdcc: the Forge kit (board, runner, close.py, gate) replaces the retired `.agent/tasks` harness; `py -3.12 -X utf8`, one pytest worker, nothing starts at 70% RAM. No code change; master at c9e9bd5 before this commit.

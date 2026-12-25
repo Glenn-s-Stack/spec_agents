@@ -33,17 +33,8 @@ repos:
       - id: detect-secrets
         args: ['--baseline', '.secrets.baseline']
 
-  # agent-task discipline: require .agent/tasks/<id>.md on agent/<id> branches.
-  # Source of truth: planning/agent-task/scripts/check_agent_task_spec.sh
   - repo: local
     hooks:
-      - id: agent-task-spec
-        name: agent-task discipline (spec required on agent/* branches)
-        entry: bash scripts/check_agent_task_spec.sh
-        language: system
-        pass_filenames: false
-        stages: [pre-commit]
-
       # drift-audit: fail commit if docs/CURRENT_STATE.md '## As of' line is
       # stale (>3 days) and the repo has commits since that date.
       # Source of truth: planning/agent-task/scripts/check_current_state_drift.py

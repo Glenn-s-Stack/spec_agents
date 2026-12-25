@@ -6,19 +6,16 @@
 Writes DIR/NAME/ and makes its first commit on `main`: a src/<pkg>/ package with
 one module, one test, pyproject (ruff 0.16.6 / pyright 1.1.411 pinned, spec-agents
 pinned to the current release tag), the stack's .pre-commit-config.yaml,
-AGENTS.md + CLAUDE.md stub + docs/, the .agent/ scaffold, byte copies of the three
-agent-task scripts, then `git init -b main`, the Forge v2 kit install, and a commit.
+AGENTS.md + CLAUDE.md stub + docs/, byte copies of the two drift scripts, then `git init -b main`, the Forge v2 kit install, and a commit.
 
 Two sources, never duplicated here:
   - templates/new_repo/ (next to this repo's scripts/): the files that are ours.
     Every `*.tmpl` file is copied with the `.tmpl` suffix dropped and these
     tokens replaced: @@NAME@@ @@PKG@@ @@TAG@@ @@TODAY@@ @@READING_ORDER@@.
     A path segment named `@@PKG@@` becomes the package name.
-  - planning/agent-task/ (canonical): the drift scripts, the verification/task
-    templates, the lenses, and the AGENTS.md reading-order block. These are
-    copied as bytes with CRLF folded to LF (the form git stores; a CRLF checkout of a
-    .sh breaks `set -eu` on Linux), which is how planning's
-    check_stack_conformance.py compares them.
+  - planning/agent-task/ (canonical): the drift scripts and the AGENTS.md reading-order
+    block. The scripts are copied as bytes with CRLF folded to LF (the form git
+    stores), which is how planning's check_stack_conformance.py compares them.
 
 Stdlib only. No GitHub remote, no network beyond what pre-commit needs for uncached hook repos.
 The repo is built in a temp dir and renamed at the end; the first commit is made only after
@@ -46,16 +43,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = REPO_ROOT / "templates" / "new_repo"
 HOME = REPO_ROOT.parent  # spec_agents and its worktrees sit beside planning/ and forge-v2/
 
-#: Canonical files mirrored byte-for-byte: (dir under planning/agent-task, name, dest in new repo).
+#: Files of planning/agent-task/scripts mirrored byte-for-byte into the new repo's scripts/.
 MIRRORED_SCRIPTS: tuple[str, ...] = (
     "check_semantic_drift.py",
     "check_current_state_drift.py",
-    "check_agent_task_spec.sh",
-)
-AGENT_TEMPLATES: tuple[str, ...] = (
-    "task-template.md",
-    "verification-template.md",
-    "verification-template-light.md",
 )
 READING_ORDER = "agents-reading-order.md"
 
@@ -238,15 +229,6 @@ def _render(work: Path, name: str, pkg: str, tag: str, sha: str, canon: Path) ->
     (work / "scripts").mkdir()
     for fname in MIRRORED_SCRIPTS:
         _copy_lf(canon / "scripts" / fname, work / "scripts" / fname)
-    agent = work / ".agent"
-    for fname in AGENT_TEMPLATES:
-        _copy_lf(canon / "agent-templates" / fname, agent / fname)
-    (agent / "lenses").mkdir()
-    for lens in sorted((canon / "agent-templates" / "lenses").glob("*.md")):
-        _copy_lf(lens, agent / "lenses" / lens.name)
-    for sub in ("tasks", "verifications"):
-        (agent / sub).mkdir(exist_ok=True)
-        (agent / sub / ".gitkeep").write_bytes(b"")
     (work / "tests" / "__init__.py").write_bytes(b"")
 
     # 3. No unreplaced token may survive in any written file.
