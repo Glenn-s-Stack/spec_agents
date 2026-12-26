@@ -59,6 +59,8 @@ _TAG = rb"v\d+\.\d+\.\d+(?![\w-]|\.\w)"
 PIN_RE = re.compile(
     rb"github\.com/(?:picnc6uy|Glenn-s-Stack)/spec_agents@(" + _TAG + rb"|[0-9a-f]{40}(?!\w))"
 )
+# Within one line; a # inside a quoted string starts no comment.
+STRING_OR_COMMENT_RE = re.compile(rb""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#""")
 WORDS_RE = re.compile(rb"(the commit of )" + _TAG)
 TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
 
@@ -105,10 +107,12 @@ def repin(data: bytes, tag: str, sha: str) -> tuple[bytes, str | None]:
     old_ref: str | None = None
     lines: list[bytes] = []
     for line in data.splitlines(keepends=True):
-        match = PIN_RE.search(line)
-        if match and b"#" not in line[: match.start()]:
+        tokens = STRING_OR_COMMENT_RE.finditer(line)
+        end = next((t.start() for t in tokens if t.group().startswith(b"#")), len(line))
+        code, comment = line[:end], line[end:]
+        if match := PIN_RE.search(code):
             old_ref = old_ref or match.group(1).decode()
-            line = PIN_RE.sub(new_pin, line, count=1)
+            line = PIN_RE.sub(new_pin, code) + comment
         lines.append(WORDS_RE.sub(rb"\g<1>" + tag.encode(), line))
     return b"".join(lines), old_ref
 

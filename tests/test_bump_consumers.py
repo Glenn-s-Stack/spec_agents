@@ -175,6 +175,30 @@ def test_one_stale_file_is_enough_to_bump(
     assert _git(app, "status", "--porcelain") == b""
 
 
+def test_two_pins_on_one_line_both_move(tmp_path: Path) -> None:
+    pre = "spec-agents{} @ git+https://github.com/Glenn-s-Stack/spec_agents@{}"
+    old, new = "a1" * 20, "b2" * 20
+    line = 'dependencies = ["{}", "{}"]\n'
+    f = tmp_path / "pyproject.toml"
+    f.write_bytes(line.format(pre.format("", old), pre.format("[tui]", old)).encode())
+    first = bump_consumers.bump_one(tmp_path, "v9.8.7", new, commit=False).status
+    second = bump_consumers.bump_one(tmp_path, "v9.8.7", new, commit=False).status
+    text = f.read_text(encoding="utf-8")
+    assert old not in text, (first, second, text)
+    assert (first, second) == ("bumped", "unchanged")
+
+
+def test_pins_after_a_quoted_hash_move_and_a_trailing_comment_stays() -> None:
+    new = "b2" * 20
+    line = 'd = ["git+https://github.com/{}#egg=a", \'github.com/{}\']  # was "github.com/{}"\r\n'
+    data = line.format(OLD_PINS[0], OLD_PINS[3], OLD_PINS[1]).encode()
+    right = f"Glenn-s-Stack/spec_agents@{new}"
+    assert bump_consumers.repin(data, TAG, new) == (
+        line.format(right, right, OLD_PINS[1]).encode(),
+        "v0.12.0",
+    )
+
+
 def test_already_right_is_unchanged(
     root: Path, sha: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
