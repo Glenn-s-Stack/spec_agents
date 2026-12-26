@@ -6,6 +6,8 @@ import threading
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from spec_agents.agents.parallel import (
     DEFAULT_PARALLEL_MODEL,
     MapResult,
@@ -276,6 +278,22 @@ def test_map_agent_haiku_5_5_long_rate_applies_only_to_the_long_call() -> None:
     long_call = (1_000 * 0.50 + 100 * 2.50 + 100_000 * 0.05) / 1_000_000
     small_call = (1_000 * 0.10 + 100 * 0.50) / 1_000_000
     assert abs(result.usage.cost_usd - (long_call + 2 * small_call)) < 1e-12
+
+
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6"])
+def test_map_agent_5_6_returns_every_result_and_a_cost(model: str) -> None:
+    client = _FakeClient()
+    result = map_agent(
+        client=client,
+        items=[1, 2, 3],
+        shared_system_text="c",
+        build_user_content=lambda i: str(i),
+        parse=_parse_echo,
+        model=model,
+    )
+    assert result.results == ["echo:1", "echo:2", "echo:3"]
+    assert result.usage.calls == 3
+    assert result.usage.cost_usd > 0
 
 
 def test_churning_flag_set_when_creation_dwarfs_reads() -> None:

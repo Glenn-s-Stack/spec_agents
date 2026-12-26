@@ -229,6 +229,9 @@ def test_pre_existing_rows_unchanged() -> None:
         "claude-opus-5": (5.0, 25.0, 6.25, 0.50),
         "claude-sonnet-5": (2.0, 10.0, 2.50, 0.20),
         "claude-fable-5-1": (10.0, 50.0, 12.50, 0.25),
+        "claude-opus-5-6": (4.0, 20.0, 5.0, 0.20),
+        "claude-sonnet-5-6": (2.0, 10.0, 2.50, 0.10),
+        "claude-haiku-4-5": (1.0, 5.0, 1.25, 0.10),
     }
     for model, (i, o, cc, cr) in expected.items():
         assert PRICING_USD_PER_MTOK[model] == {
