@@ -22,6 +22,12 @@ The branch line names the last commit that is NOT one of this block's own refres
 generated: 2026-10-24
 <!-- /generated:repo-facts -->
 
+## As of 2026-12-26 - kit v0.6.54 and wave 1 cards
+
+The Forge kit goes from v0.6.51 to v0.6.54, and spec_agents is back on the runner list for three cards of the hand-off
+2026-12-26-lift-all-apps (wave 1): `sa-prices-56`, `sa-release-0-13` and `sa-bump-consumers-commit-pin`. No release is
+cut and no app is moved to a new version by these cards; the tag and the bump stay driver steps.
+
 ## As of 2026-12-25 - the retired harness is out of the new-app template
 
 `scripts/new_repo.py` no longer writes `.agent/` (task and verification templates, lenses), the `check_agent_task_spec.sh`
