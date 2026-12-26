@@ -17,7 +17,9 @@ human-readable source is the operator's memory entry `reference_model_tiers`.
 
 Verification dates differ by row: the pre-5.5 rows were verified 2026-05-30; the
 three 5.5 rows (Opus, Sonnet, Haiku) were read 2026-10-09; the Fable 5.2 row was
-read 2026-11-17 (each row says so).
+read 2026-11-17; the two 5.6 rows (Opus, Sonnet) come from the model table bundled
+with Claude Code 2.1.358, cached 2026-12-10 (each row says so). The undated
+claude-haiku-4-5 row repeats the dated one.
 Not representable by this signature: 1h cache writes, Batch API, fast mode and
 the US data-residency 1.1x multiplier.
 
@@ -31,9 +33,8 @@ from __future__ import annotations
 
 from typing import Final
 
-# Per-MTok pricing. Rows other than the three 5.5 rows were verified against the live
-# API rate card 2026-05-30; the 5.5 rows were read 2026-10-09 (each row cites it)
-# (platform.claude.com/docs/en/about-claude/pricing). Cache multipliers per
+# Per-MTok pricing. The module docstring gives each row's source and date; the rate
+# card is platform.claude.com/docs/en/about-claude/pricing. Cache multipliers per
 # Anthropic's model: 5m cache_creation = 1.25× input; cache_read = 0.1× input,
 # except where a row says otherwise.
 PRICING_USD_PER_MTOK: Final[dict[str, dict[str, float]]] = {
@@ -120,6 +121,29 @@ PRICING_USD_PER_MTOK: Final[dict[str, dict[str, float]]] = {
         "output": 0.50,
         "cache_creation": 0.125,
         "cache_read": 0.01,
+    },
+    "claude-opus-5-6": {
+        # Model table bundled with Claude Code 2.1.358 (cached 2026-12-10): same
+        # price as Opus 5.5. cache_read is a flat $0.20 (0.05x input), NOT 0.1x ($0.40).
+        "input": 4.0,
+        "output": 20.0,
+        "cache_creation": 5.0,
+        "cache_read": 0.20,
+    },
+    "claude-sonnet-5-6": {
+        # Model table bundled with Claude Code 2.1.358 (cached 2026-12-10): same
+        # price as Sonnet 5.5. cache_read is a flat $0.10 (0.05x input), NOT 0.1x ($0.20).
+        "input": 2.0,
+        "output": 10.0,
+        "cache_creation": 2.50,
+        "cache_read": 0.10,
+    },
+    "claude-haiku-4-5": {
+        # The undated id of claude-haiku-4-5-20251001: keep the two rows equal.
+        "input": 1.0,
+        "output": 5.0,
+        "cache_creation": 1.25,
+        "cache_read": 0.10,
     },
 }
 
