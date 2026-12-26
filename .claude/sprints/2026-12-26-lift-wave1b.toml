@@ -1,0 +1,6 @@
+# Filed by the driver 3035d71c 2026-12-26: Boarded by the driver 3035d71c 12-26 (hand-offs 2026-12-26-lift-all-apps wave 1, 2026-12-26-linux-runs).
+goal = "Wave 1 (rest) of 2026-12-26-lift-all-apps, and the Linux runs by hand only (2026-12-26-linux-runs; Glenn 12-26 08:49 and 07:58)."
+opened = "2026-12-26"
+cards = [
+  "sa-bump-consumers-commit-pin",
+]
