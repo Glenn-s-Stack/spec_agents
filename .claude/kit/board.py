@@ -1,7 +1,7 @@
 """Kanban board for Forge v2. .claude/forge/board.toml is the source of truth; only kit scripts move cards.
 
 py -3.12 kit/board.py add --slug S --goal "DONE line" --property P --done-when CMD [--risk-path P ...] [--tier T]
-py -3.12 kit/board.py move SLUG COLUMN [--note TEXT] [--set KEY=VALUE ...] | list [--status COLUMN]
+py -3.12 kit/board.py move SLUG COLUMN [--note TEXT] [--set KEY=VALUE ...] [--reason TEXT [--finding TEXT ...]] | list [--status COLUMN]
 py -3.12 kit/board.py stats [--since DATE] | sync   (sync starts a run: ledger cards to done, stranded ones to ready; a checked card not yet gated stays for the gate, one a live gate holds, or a finished one names, stays for the loop to adopt) | show SLUG (the text a builder reads)
 A move from backlog or needs_you to ready first runs the card's done_when on main (with card/<slug>'s tests laid over it, as close.py check does) and refuses when it already passes; --force skips that and notes it.
 Each prints one JSON object (all but list and stats under BUDGET characters, see fit). --set keeps run fields on the card (base_sha, rounds, launches, first_pass, review).
@@ -21,19 +21,39 @@ import time
 import tomllib
 from pathlib import Path
 
-from close import _pairs, _path, accepted, advance_pid, advance_stop, alone_cmd, born, cleanup, config, git, main_reds, matches, ok, probe, read_json, record, state_dir
+from close import _pairs, _path, accepted, advance_pid, advance_stop, alone_cmd, born, cleanup, config, git, main_reds, matches, ok, plain_folder, probe, read_json, record, state_dir, write_synced
 from guard import local, portable, repo_roots, scratch_root
 
 COLUMNS = {"backlog": "Backlog", "ready": "Ready", "building": "Building", "checking": "Checking", "gate": "Gate", "done": "Done", "needs_you": "Needs you"}
-FIELDS = ("slug", "goal", "property", "done_when", "risk_paths", "tier", "status", "notes", "moved", "claims", "branch", "after")
+FIELDS = ("slug", "goal", "property", "done_when", "risk_paths", "tier", "status", "notes", "moved", "claims", "branch", "after", "released", "released_first")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+HELD = ("backlog", "needs_you")  # on hold: only a person moves such a card on
 SPIN = 300  # tries at 0.1 s for the board lock
 BUDGET, SHOWN, WHY = 24_000, 20, 300  # v0.6.11: characters of one answer a runner relays (its Bash tool hands back 30,000 inline; 30,836 stopped pathfinder 11-18), entries of a long list shown, characters of a wait reason
 OVER = "byte budget: next queue call"
 REGATE = ("slug", "goal", "property", "done_when", "claims", "risk_paths", "tier", "launches", "rounds", "base_sha", "head_sha", "worktree", "review", "findings", "conflicts")  # what the loop gates a regate card with
-TEXT = ("slug", "goal", "property", "done_when", "claims", "risk_paths")  # what a builder reads; `show` gives it, one card at a time
-BARE = ("slug", "tier", "launches", "rounds", "base_sha", "head_sha", "worktree", "conflicts", "pinned")  # v0.6.46: the run fields alone, about 350 characters: what adopt and the regates past the budget send (the loop asks `show` for the text when a round needs it)
+TEXT = ("slug", "goal", "property", "done_when", "claims", "risk_paths", "digest")  # what a builder reads, and `digest` of it; `show` gives it, one card at a time
+BARE = (
+    "slug",
+    "tier",
+    "launches",
+    "rounds",
+    "base_sha",
+    "head_sha",
+    "worktree",
+    "conflicts",
+    "pinned",
+)  # v0.6.46: the run fields alone, about 350 characters: what adopt and the regates past the budget send (the loop asks `show` for the text when a round needs it)
 LATER = 10  # regates sent bare in one answer; more stay in checking for the next run
+
+
+def digest(card: dict) -> str:
+    """What card-loop.js checks a relayed card's text against (its `digest`, the same steps; tests/test_relay_digest.py holds the two together): slug, goal, property, done_when and the risk paths (joined with U+001E) are joined with U+001F, and
+    FNV-1a 32 runs over the Unicode code points of that text (h = 0x811C9DC5; per code point h = (h xor it) * 0x01000193 mod 2^32), written as 8 hex digits."""
+    h = 0x811C9DC5
+    for ch in "\x1f".join([*(card.get(k) or "" for k in ("slug", "goal", "property", "done_when")), "\x1e".join(card.get("risk_paths") or [])]):
+        h = (h ^ ord(ch)) * 0x01000193 & 0xFFFFFFFF
+    return f"{h:08x}"
 
 
 def _size(cards: list[dict], keys) -> int:
@@ -67,7 +87,7 @@ def _toml(v) -> str:  # JSON strings and lists are valid TOML values
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{time.time_ns()}.tmp")  # its own name: no writer or reader shares it
-    tmp.write_text(text, encoding="utf-8")
+    write_synced(tmp, text)
     try:
         _retry(lambda: tmp.replace(path))
     finally:
@@ -102,6 +122,12 @@ def locked(repo: Path):
                 lock.unlink()
 
 
+def _release(card: dict) -> None:
+    """The card became launchable: the time of this release, and once for its life the first one (the ledger counts from it)."""
+    card["released"] = now()
+    card.setdefault("released_first", card["released"])
+
+
 def add(repo: Path, a) -> dict:
     if not SLUG.match(a.slug):
         raise ValueError(f"slug {a.slug!r} must be lower-case letters, digits and dashes")
@@ -126,13 +152,18 @@ def add(repo: Path, a) -> dict:
         **({"claims": a.claim} if a.claim else {}),
         **({"after": a.after} if a.after else {}),
     }
+    if card["status"] == "ready":
+        _release(card)
     with locked(repo) as cards:
         if any(c["slug"] == a.slug for c in cards):
             raise ValueError(f"card {a.slug} is already on the board")
         if bad := [s for s in a.after if s == a.slug or all(c["slug"] != s for c in cards)]:
             raise ValueError(f"--after {bad[0]}: no such card on the board (a card cannot wait on itself)")
         cards.append(card)
-    return card
+    whole, cap = steer(card["notes"], len(card["notes"])), steer.__defaults__[0]  # a cap of the full length cuts nothing: the text as steer measures it
+    if steer(whole) == whole:
+        return card
+    return {**card, "warn": f"notes are {len(whole)} characters: the builder is shown the first {cap} and the last {cap}; put what the builder must not miss in the property"}  # a copy: the board never holds it
 
 
 RED_CARDS = 3  # v0.6.45: red cards (a card with `reds`: the main reds it repairs) open at once; the rest wait for the next recheck
@@ -163,7 +194,7 @@ def board_reds(repo: Path, red, base: str) -> list[str]:
                 "property": f"fails on {cfg['main']} now, passes after: {', '.join(ids)}",
                 "done_when": " ".join([alone_cmd(cfg["full_cmd"]), *map(shlex.quote, ids)]),
                 "risk_paths": [f],
-                "tier": "high" if high else "low",
+                "tier": "high",  # its fix may edit the test: close.py merges it only with an accepting review
                 "status": "needs_you" if high else "ready",
                 "notes": note,
                 "moved": now(),
@@ -172,7 +203,7 @@ def board_reds(repo: Path, red, base: str) -> list[str]:
             # passed on main, now red again: the same card, for a person (a test that comes and goes must not launch a builder each time)
             back = next((c for c in cards if c["status"] == "done" and CLOSED in c["notes"] and set(ids) & set(c.get("reds") or ())), None)
             if back:
-                for k in ("excused", "started", "work_min"):  # its first life's: an old excuse does not cover a new red
+                for k in ("excused", "started", "work_min", "released", "released_first"):  # its first life's: an old excuse does not cover a new red
                     back.pop(k, None)
                 back.update(card, status="needs_you", notes=f"{note}\nparked: red on main again at {base[:9]} after it passed there: it comes and goes")
                 new.append(back["slug"])
@@ -182,6 +213,8 @@ def board_reds(repo: Path, red, base: str) -> list[str]:
             while slug in taken:
                 slug, n = f"red-{stem}-{n}", n + 1
             cards.append({"slug": slug, **card})
+            if not high:
+                _release(cards[-1])
             new.append(slug)
     return new
 
@@ -212,16 +245,46 @@ def refuse_moot(repo: Path, slug: str, done_when: str, claims) -> None:
         raise ValueError(f"{slug}: done_when already passes on {config(repo)['main']} {p['base_sha'][:9]}{' with the tests of card/' + slug if p['overlay'] else ''}, so it tests no change; fix the card, or move it with --force")
 
 
-def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: bool = False) -> dict:
-    if column == "needs_you" and (h := str(read_json(state_dir(repo) / "checks" / f"{slug}.json", {}).get("head_sha") or "")) and not ok(repo, "merge-base", "--is-ancestor", h, f"card/{slug}") and ok(repo, "tag", "-f", f"parked/{slug}-{h[:9]}", h):
-        note = f"{note or ''} (its last checked head {h[:9]} is not on card/{slug}: kept as tag parked/{slug}-{h[:9]})".strip()  # v0.6.25 (11-26 pf-lib2-toolbar): card/<slug> moves only on a green check; the cleanup below removes the builder's worktree
+PARKS = ".claude/forge/parks.jsonl"
+FINDING = re.compile(r" ; (?=(?:-?\d+|[? ]) (?:blocker|medium|low) )")  # between two findings of the card's `findings` field; card-loop.js q() makes the `?` of an unscored one a space
+
+
+def _log_park(repo: Path, card: dict, head: str, reason: str, findings) -> None:
+    """One line per park, appended to PARKS. Without findings from the loop, the card's own: a gate an earlier run started parks a card this run never reviewed. The loop's retry of a move that did work is the same park, not a second line."""
+    path = repo / PARKS
+    row = {"head": head, "reason": reason, "findings": list(findings) or [f.strip() for f in FINDING.split(str(card.get("findings") or "")) if f.strip()]}
+    start, rest = json.dumps({"slug": card["slug"]})[:-1] + ", ", json.dumps(row, ensure_ascii=False)[1:]
+    text = _retry(lambda: path.read_text(encoding="utf-8", errors="replace")) if path.exists() else ""
+    if card["status"] == "needs_you" and next((x for x in reversed(text.split("\n")) if x.startswith(start)), "").endswith(rest):
+        return
+    line = "\n" * (not text.endswith("\n") and bool(text)) + f'{start}"at": {json.dumps(now())}, {rest}\n'  # a line a crash cut short is not joined
+    with _retry(lambda: path.open("ab")) as f:
+        f.write(line.encode("utf-8", "replace"))
+
+
+def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: bool = False, reason: str | None = None, findings=(), unless_held: bool = False) -> dict:
+    h = str(read_json(state_dir(repo) / "checks" / f"{slug}.json", {}).get("head_sha") or "") if column == "needs_you" else ""
+    if h and not ok(repo, "merge-base", "--is-ancestor", h, f"card/{slug}") and ok(repo, "tag", "-f", f"parked/{slug}-{h[:9]}", h):
+        note = (
+            f"{note or ''} (its last checked head {h[:9]} is not on card/{slug}: kept as tag parked/{slug}-{h[:9]})".strip()
+        )  # v0.6.25 (11-26 pf-lib2-toolbar): card/<slug> moves only on a green check; the cleanup below removes the builder's worktree
+    if column == "needs_you" and len(reason or "") > 240:  # card-loop.js q(): the note holds 240 characters
+        note = f"{note or ''} ... whole reason in {PARKS}".strip()
     card = next((c for c in load(repo) if c["slug"] == slug), {}) if column == "ready" and not force else {}
-    if card.get("status") in ("backlog", "needs_you"):  # a person's approval, not the loop returning a card
+    if card.get("status") in HELD and not unless_held:  # a person's approval, not the loop returning a card
         refuse_moot(repo, slug, card["done_when"], card.get("claims") or ())
     with locked(repo) as cards:
         card = next((c for c in cards if c["slug"] == slug), None)
         if card is None:
             raise KeyError(f"no card {slug} on the board")
+        if unless_held and card["status"] in HELD:  # the loop's own return of a card, asked under the lock: the hold wins, and the answer's status says so
+            return card
+        if column == "needs_you" and reason is not None:
+            _log_park(repo, card, h, reason, findings)
+        if column == "building" and card["status"] == "ready":
+            card.pop("findings", None)  # a new launch: the last one's review is not its own
+            card.pop("readers", None)
+            card.pop("second_pass", None)
         resume, _ = card.pop("resume_head", None), card.pop("resume_base", None)  # crash plan row 5: sync's offer holds for the card as sync left it; any move drops it (a parked card may be rewritten), unless `sets` gives it back
         card.update({k: _value(v) for k, _, v in (s.partition("=") for s in sets) if k and k not in FIELDS})
         if column == "building":
@@ -229,13 +292,17 @@ def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: b
             card.pop("head_sha", None)  # a builder has it again: the head its check passed (close.py advance) is not its head now
             if resume:  # offered once per tip
                 card["resume_tried"] = resume
-        if (h := card.pop("regate_head", None)) and column == "gate" and card.get("status") in ("checking", "gate"):  # v0.6.42: a gate starts on the head sync kept for it (gate.py start): only now is that head used up; any other move drops it (a driver step via needs_you uses up nothing)
+        if (
+            (h := card.pop("regate_head", None)) and column == "gate" and card.get("status") in ("checking", "gate")
+        ):  # v0.6.42: a gate starts on the head sync kept for it (gate.py start): only now is that head used up; any other move drops it (a driver step via needs_you uses up nothing)
             card["regate_head" if any(s.startswith("land_tried=") for s in sets) else "regated_sha"] = h  # kit-regate-stamp-late: landOld's move lands an old gate and keeps the head; gate.py start's gate -> gate stamps it
         if card.get("status") in ("building", "checking") and column != card["status"] and card.get("moved"):  # K4b-1: time in building (builder) or checking (review) is agent work; the workflow has no clock, so the scripts keep it
             card["work_min"] = round(float(card.get("work_min") or 0) + max((datetime.datetime.fromisoformat(now()) - datetime.datetime.fromisoformat(card["moved"])).total_seconds(), 0) / 60, 1)
         if column not in ("backlog", "needs_you") and card.get("status") in ("backlog", "needs_you"):
             card["launch_base"] = card.get("launches") or 0  # an approval (to ready, or an operator step to checking or gate): the cap of 3 counts launches from here (v0.6.13)
             card["kill_refunds"] = 0  # and the refunds for a run cut off by its cap start again (v0.6.14)
+            if column != "done":  # closed by hand, not released
+                _release(card)
         card.update(status=column, moved=now(), notes=f"{card['notes']}\n{note or ''}".strip())
     if column in ("needs_you", "ready"):  # off the line: the builder's worktree goes, card/<slug> stays (outside the lock)
         cleanup(repo, card, keep_branch=True)
@@ -384,12 +451,16 @@ def sync(repo: Path) -> dict:
             to = "done" if c["slug"] in {r.get("card") for r in rows} else c["status"] if c["status"] in ("checking", "gate") and (g := _adopted(repo, c, live, held)) else "ready" if c["status"] in ("building", "checking", "gate") else c["status"]
             if to in ("checking", "gate"):
                 adopt.setdefault(g, []).append({k: c[k] for k in BARE if k in c})  # the rest stays on the board
-            if to == "ready" and c["status"] in ("checking", "gate") and ((head := _gated(repo, c))[0]):  # v0.6.9: gate first on restart, once per head (v0.6.43: a second fault at that head parks, below); v0.6.46: every one of them, none is rebuilt; how much of each the answer holds is settled below
+            if (
+                to == "ready" and c["status"] in ("checking", "gate") and ((head := _gated(repo, c))[0])
+            ):  # v0.6.9: gate first on restart, once per head (v0.6.43: a second fault at that head parks, below); v0.6.46: every one of them, none is rebuilt; how much of each the answer holds is settled below
                 head, lands[c["slug"]] = head
                 to = "checking"
                 c["regate_head"] = head  # v0.6.42: kept, not used up: board_now's sync, a held or braked tick's and plan's all list it until a gate starts on it (12-11: plan's second sync rebuilt it)
                 regate.append(c)
-            elif to == "ready" and c["status"] in ("checking", "gate") and (h := _gated(repo, c, spent=True)[0]):  # v0.6.43 (12-12 review): a line fault at a head whose regate is spent names nothing to change; a rebuild there looped to the cap on a broken main
+            elif (
+                to == "ready" and c["status"] in ("checking", "gate") and (h := _gated(repo, c, spent=True)[0])
+            ):  # v0.6.43 (12-12 review): a line fault at a head whose regate is spent names nothing to change; a rebuild there looped to the cap on a broken main
                 to, c["notes"] = "needs_you", f"{c['notes']}\nparked: line fault twice at head {h[:9]}"
                 back.append(c)  # its worktree goes, card/<slug> stays, as a park by move
             if to == "ready" and c["status"] == "building" and (tip := _resume(repo, c))[0]:  # crash plan row 5: the builder's commits are checked, not built again; the branch and its worktree stay
@@ -412,7 +483,10 @@ def sync(repo: Path) -> dict:
     return {
         "toplevel": git(Path.cwd(), "rev-parse", "--show-toplevel", check=False),
         "main": config(repo)["main"],
-        "regate": [{**{k: c[k] for k in (REGATE if c in whole else BARE) if k in c}, **({"land_gate": g, "regated": c.get("regated_sha") == c["regate_head"]} if (g := lands[c["slug"]]) else {})} for c in regate],  # the loop gates these first (v0.6.43: lands land_gate first)
+        "regate": [
+            {**{k: c[k] for k in (REGATE if c in whole else BARE) if k in c}, **({"digest": digest(c)} if c in whole else {}), **({"land_gate": g, "regated": c.get("regated_sha") == c["regate_head"]} if (g := lands[c["slug"]]) else {})}
+            for c in regate
+        ],  # the loop gates these first (v0.6.43: lands land_gate first)
         "adopt": [{"gate": g, "live": g == live, "cards": cs} for g, cs in adopt.items()],  # the loop waits for each of these gates and applies its outcome, before any gate of its own
         "sprint_why": why,
         "sprint_cards": listed,
@@ -427,7 +501,20 @@ def plan(repo: Path, limit: int) -> dict:
     from run_loop import brake, scrub  # run_loop imports board, so not at the top
 
     cfg = config(repo)  # v0.6.12 (R5): lane = the selection a landing runs, for the builder prompt
-    return {**sync(repo), **queue(repo, limit), "brake": brake(repo, scrub(os.environ), timed=True), "first_effort": e if (e := str(cfg["first_effort"]).strip().lower()) in ("low", "medium", "high") else "", "lane": {"select": cfg["select_cmd"], "run": cfg["full_cmd"]} if cfg["select_cmd"] else None, "tripwires": (repo / "scripts" / "tripwires.txt").is_file(), **({"scratch": s} if (s := scratch_root()) != "C:/pt" else {})}  # v0.6.44: the builder runs bt.py --tripwires last
+    r = cfg["review_readers"] if type(cfg["review_readers"]) in (int, float) else 0  # not a boolean
+    m = cfg["suite_timeout_min"]
+    return {
+        **sync(repo),
+        **queue(repo, limit),
+        "brake": brake(repo, scrub(os.environ), timed=True),
+        "first_effort": e if (e := str(cfg["first_effort"]).strip().lower()) in ("low", "medium", "high") else "",
+        "readers": 3 if r > 3 else int(r) if r in (1, 2, 3) else 0,
+        "second_pass": cfg["second_pass"] is True,  # the literal true only
+        "suite_waits": max(15, int(-(-(m + 10) // 9))) if type(m) in (int, float) and 0 < m < float("inf") else 15,  # 540 s waits that cover one suite run and 10 min, rounded up
+        "lane": {"select": cfg["select_cmd"], "run": cfg["full_cmd"]} if cfg["select_cmd"] else None,
+        "tripwires": (repo / "scripts" / "tripwires.txt").is_file(),
+        **({"scratch": s} if (s := scratch_root()) != "C:/pt" else {}),
+    }  # v0.6.44: the builder runs bt.py --tripwires last
 
 
 def overlap(a: dict, b: dict) -> bool:
@@ -457,7 +544,13 @@ def park_tired(repo: Path) -> list[str]:
     tired = [c for c in load(repo) if c["status"] == "ready" and _launched(c) >= STRIKES]
     for c in tired:
         last = next((x.partition("parked:")[2].strip() for x in reversed(c["notes"].splitlines()) if x.startswith("parked:") and not x.startswith("parked: launched ")), "no park recorded")  # not a strike note of its own
-        move(repo, c["slug"], "needs_you", f"parked: launched {_launched(c)} times since its approval ({STRIKES} strikes); last park: {last[:100]}; " + (f"card/{c['slug']} holds its last work" if _built(repo, c["slug"]) else f"card/{c['slug']} does not exist, so no builder committed anything"))
+        move(
+            repo,
+            c["slug"],
+            "needs_you",
+            f"parked: launched {_launched(c)} times since its approval ({STRIKES} strikes); last park: {last[:100]}; "
+            + (f"card/{c['slug']} holds its last work" if _built(repo, c["slug"]) else f"card/{c['slug']} does not exist, so no builder committed anything"),
+        )
     return [c["slug"] for c in tired]
 
 
@@ -524,7 +617,17 @@ def _queue_once(repo: Path, limit: int, skip=()) -> dict:
             waits[c["slug"]] = f"max {limit} reached"
         else:
             picked.append(c)
-    return {"queue": [{**{k: c[k] for k in ("slug", "goal", "property", "done_when", "claims", "risk_paths", "tier", "launches", "conflicts", "moved", "resume_head", "resume_base") if k in c}, **({"steer": s} if (s := steer(c.get("notes") or "")) else {})} for c in picked], "waits": waits}  # K14c: what the loop reads; fit keeps the answer under BUDGET
+    return {
+        "queue": [
+            {
+                **{k: c[k] for k in ("slug", "goal", "property", "done_when", "claims", "risk_paths", "tier", "launches", "conflicts", "moved", "resume_head", "resume_base") if k in c},
+                "digest": digest(c),
+                **({"steer": s} if (s := steer(c.get("notes") or "")) else {}),
+            }
+            for c in picked
+        ],
+        "waits": waits,
+    }  # K14c: what the loop reads; fit keeps the answer under BUDGET
 
 
 def fit(out: dict) -> dict:
@@ -612,7 +715,7 @@ def stats(repo: Path, since: str, sprint_file: str = "") -> dict:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="board.py")
-    p.add_argument("--repo", default=".")
+    p.add_argument("--repo")
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add")
     for flag in ("--slug", "--goal", "--property", "--done-when"):
@@ -628,7 +731,10 @@ def main(argv=None) -> int:
     m.add_argument("column", choices=COLUMNS)
     m.add_argument("--note")
     m.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    m.add_argument("--reason", help=f"a park's whole reason: to needs_you only, appended to {PARKS}")
+    m.add_argument("--finding", action="append", default=[], help="with --reason: one finding of the reviewer (repeatable)")
     m.add_argument("--force", action="store_true", help="to ready without the probe (the note says so)")
+    m.add_argument("--unless-held", action="store_true", help="leave a card in needs_you or backlog as it is; the answer's status says so")
     sub.add_parser("show").add_argument("slug")
     sub.add_parser("list").add_argument("--status", choices=COLUMNS)
     sub.add_parser("start").add_argument("--slugs", nargs="+", required=True)
@@ -642,12 +748,12 @@ def main(argv=None) -> int:
     st.add_argument("--since", default="")
     st.add_argument("--sprint", default="")
     a = p.parse_args(argv)
-    repo = repo_roots(Path(a.repo).resolve(), os.environ)[0]  # one board, even from a worktree
+    repo = plain_folder(a.repo) or repo_roots(Path(a.repo or ".").resolve(), os.environ)[0]  # one board, even from a worktree
     try:
         out = {
             "add": lambda: add(repo, a),
-            "move": lambda: move(repo, a.slug, a.column, " ".join(filter(None, [a.note, "(--force: no probe)" * a.force])) or None, a.set, a.force),
-            "show": lambda: {k: v for k, v in {c["slug"]: c for c in load(repo)}[a.slug].items() if k in TEXT},
+            "move": lambda: move(repo, a.slug, a.column, " ".join(filter(None, [a.note, "(--force: no probe)" * a.force])) or None, a.set, a.force, a.reason, a.finding, a.unless_held),
+            "show": lambda: {**(c := {k: v for k, v in {c["slug"]: c for c in load(repo)}[a.slug].items() if k in TEXT}), "digest": digest(c)},
             "list": lambda: {"cards": [c for c in load(repo) if a.status in (None, c["status"])]},
             "start": lambda: start(repo, a.slugs),
             "stats": lambda: stats(repo, a.since, a.sprint),

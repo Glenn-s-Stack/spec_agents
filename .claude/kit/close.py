@@ -1,7 +1,7 @@
 """Card closing for Forge v2: check a card, pick its tier, merge a green gate, write the ledger.
 
 py -3.12 kit/close.py check --slug S [--base SHA] [--head SHA]   (the property is the card's done_when on the board)
-py -3.12 kit/close.py review --slug S --head SHA --verdict accept|fix|park [--blockers N] [--mediums N] [--model M]
+py -3.12 kit/close.py review --slug S --head SHA --verdict accept|fix|park [--blockers N] [--mediums N] [--model M] [--tier T] [--round N] | verdicts [--since DATE]   (how many reviews gave each verdict, per tier)
 py -3.12 kit/close.py advance --slug S [--base SHA] [--head SHA] [--worktree W] [--launches N] [--rounds N]   (check + tier + checking; a --head that descends from card/S is checked and card/S moved to it)
 py -3.12 kit/close.py advance-start (advance's flags) [--wait] [--max 540]   advance detached: prints {"advance": id}, or its result when done within --max
 py -3.12 kit/close.py advance-wait ID [--max 540]   the result when done (exit 0), or {"advance": id, "running": true} (exit 3); results live in forge/advances/ID.json
@@ -16,6 +16,8 @@ import contextlib
 import ctypes
 import datetime
 import fnmatch
+import functools
+import glob
 import json
 import os
 import re
@@ -31,8 +33,12 @@ from guard import inside, local, repo_roots
 DEFAULTS = {
     "main": "main",
     "first_effort": "medium",  # card-loop.js builds a card's first launch at this effort, every later round at medium; "low" or "" in forge.toml
+    "review_readers": 0,  # 1 to 3: cheap read-only readers (agents/reader.md) look at a high-tier card before its first review; the reviewer runs what they found
+    "second_pass": False,  # true: a second builder reads and repairs a green low-tier card with product code once before the gate (card-loop.js stageSecond)
     "full_cmd": "py -3.12 -m pytest -q",
     "pytest_max_files": 5,  # pytest_max_files: the most test files one builder pytest call may name (guard.py narrow-pytest)
+    "fence": False,  # true: a Python that close.run (check, probe, seam, selector, gate) or a builder's session starts cannot reach another machine (kit/fence/sitecustomize.py, which names its limits)
+    "fence_private": [],  # with fence: folders or files such a Python cannot open, list or connect to, e.g. ["~/notes", "$ONEDRIVE/tax"]; the run's worktree and the gate's folders stay open. One that is not absolute once ~ and $NAME are expanded stops the run
     "import_cmd": "",  # e.g. py -3.12 -c "import pkg; print(pkg.__file__)"
     "test_globs": ["tests/*", "*test_*.py", "*_test.py"],
     "high_risk": [".claude/*", "CLAUDE.md", "AGENTS.md", "pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg", "conftest.py", "*/conftest.py", ".pre-commit-config.yaml", ".gitattributes", "scripts/gates.py"],  # a repo's forge.toml adds to these
@@ -54,14 +60,10 @@ DEFAULTS = {
     "red_hold_h": 0,  # v0.6.45: hours a test may stay red on main before the queue launches only red cards and Glenn's asks; 0 = never hold
     "serial_paths": [],  # with overlap_low: paths (globs) whose cards never overlap, on top of high_risk (star-import modules, gate scripts)
 }
+VERDICTS = ("accept", "fix", "park")
 LEDGER_KEYS = ("done", "tier", "first_pass", "rounds", "launches", "rebased", "resolved", "pinned", "minutes", "worktree", "review", "findings")
-MEM_HOLD, MEM_RESUME, MEM_HALVE, RERUN_WAIT_S, RERUN_POLL_S = (
-    75.0,
-    70.0,
-    65.0,
-    900,
-    15,
-)  # RERUN_*: a failed head property or seam run waits at most RERUN_WAIT_S (polling every RERUN_POLL_S) for RAM under MEM_RESUME, then runs once more (12-11: four good pf cards parked under 77-82% RAM). v0.6.28 (Glenn 11-27 "keep memory use below 75%": three 0x12B bugchecks on bad RAM pages, the last at 88% used): no card starts at MEM_HOLD until under MEM_RESUME; a gate halves pytest -n at MEM_HALVE
+# RERUN_*: a failed head property or seam run waits at most RERUN_WAIT_S (polling every RERUN_POLL_S) for RAM under MEM_RESUME, then runs once more (12-11: four good pf cards parked under 77-82% RAM). v0.6.28 (Glenn 11-27 "keep memory use below 75%": three 0x12B bugchecks on bad RAM pages, the last at 88% used): no card starts at MEM_HOLD until under MEM_RESUME; a gate halves pytest -n at MEM_HALVE
+MEM_HOLD, MEM_RESUME, MEM_HALVE, RERUN_WAIT_S, RERUN_POLL_S = 75.0, 70.0, 65.0, 900, 15
 
 
 def config(repo: Path) -> dict:
@@ -74,7 +76,20 @@ def state_dir(repo: Path) -> Path:
     return repo / ".claude" / "forge"
 
 
+def write_synced(path: Path, text: str, newline: str | None = None) -> None:
+    """Write a temp file through to the disk, before the caller swaps it over a state file. Without the fsync a crash can keep the rename and lose the bytes (12-24: a ledger all NUL)."""
+    with open(path, "w", encoding="utf-8", newline=newline) as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+PLAIN: set[Path] = set()  # the --repo folders that are no checkout top (plain_folder): git started in one would act on the repo around it
+
+
 def _git(repo, args) -> subprocess.CompletedProcess:
+    if repo in PLAIN:  # so no ref, worktree or merge of that repo is reached: every git call fails as in a folder in no repo
+        return subprocess.CompletedProcess(args, 128, "", f"{repo} is not the top of a git checkout")
     return subprocess.run(["git", "-c", "core.quotepath=off", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="replace")
 
 
@@ -89,10 +104,81 @@ def ok(repo, *args: str) -> bool:
     return _git(repo, args).returncode == 0
 
 
-def run(cmd: str, cwd: Path, extra=(), timeout=None) -> tuple[int, str]:
-    """Run a configured command (no shell); return (exit code, UTF-8 output). Over timeout seconds it is killed with its children: TimeoutError. No .pyc: a same-size file swapped within a second would run stale bytecode."""
+def plain_folder(given: str | None) -> Path | None:
+    """--repo's folder when it is not the top of a git checkout: a command then works on that folder, never on the repo around it (12-25: twelve probe cards on the lane's board). None for a top, or no --repo: guard.repo_roots answers."""
+    folder = Path(given or ".").resolve()
+    PLAIN.discard(folder)  # asked anew
+    top = git(folder, "rev-parse", "--show-toplevel", check=False)
+    if not given or top and os.path.normcase(Path(top).resolve()) == os.path.normcase(folder):
+        return None
+    PLAIN.add(folder)
+    return folder
+
+
+FENCE = Path(__file__).resolve().parent / "fence"
+FENCE_PROBE = "import sys; sys.modules['sitecustomize'].FENCED; sys.audit('socket.connect', None, ('192.0.2.1', 9))"  # the event alone, no socket, so nothing is sent when the fence is down
+NOT_RUN: list[str] = []  # what run() answered, since the last scratch() began, for a command it did not run because the fence is down
+
+
+class FenceDown(RuntimeError):
+    """A measurement held a command that was not run: its non-zero exit says nothing about the code, so it is never a red."""
+
+
+def repo_tops(cwd: Path) -> tuple[Path, Path] | None:
+    """(the worktree cwd is in, its main repo); None in no repo. Read from the .git files, not through guard.repo_roots: that costs every run two git calls, also where there is no fence."""
+    top = main = next((p for p in (cwd.resolve(), *cwd.resolve().parents) if (p / ".git").exists()), None)
+    if top and (top / ".git").is_file():  # a worktree: .git names its git folder, whose commondir names the main repo's
+        link = top / (top / ".git").read_text(encoding="utf-8").partition(":")[2].strip() / "commondir"
+        main = (link.parent / link.read_text(encoding="utf-8").strip()).resolve().parent if link.exists() else top
+    return (top, main) if top else None
+
+
+def fence_on(cwd: Path) -> bool:
+    """`fence` in the forge.toml of the main repo cwd is in; False in no repo."""
+    return bool((tops := repo_tops(cwd)) and config(tops[1])["fence"])
+
+
+def private_env(cwd: Path) -> dict:
+    """FORGE_FENCE_PRIVATE for a fenced run in cwd: a line "<entry>\\t<path>" for each fence_private entry, one with no entry for each folder that stays open, after the lines this process was itself given (a session opens the main repo; a check it starts in a worktree does not). FenceDown for an entry that names no path."""
+    top, main = repo_tops(cwd)
+    cfg, lines = config(main), [x for x in os.environ.get("FORGE_FENCE_PRIVATE", "").split("\n") if x and (top == main or x != f"\t{main}")]
+    if not isinstance(cfg["fence_private"], list):
+        raise FenceDown("forge fence: fence_private in forge.toml is not a list")
+    for entry in map(str, cfg["fence_private"]):
+        path = re.sub(r"^~(?=[\\/]|$)|\$(\w+|\{\w+\})", lambda m: (os.environ.get(m[1].strip("{}")) if m[1] else os.path.expanduser("~")) or "\0", entry)
+        if not os.path.isabs(path) or re.search(r"[\0-\x1f]", path):
+            raise FenceDown(f"forge fence: the fence_private entry {entry!r} in forge.toml does not expand to an absolute path")
+        lines.append(f"{entry}\t{os.path.abspath(path)}")
+    lines += [f"\t{os.path.abspath(p)}" for p in (top, state_dir(main) / "gates", os.path.expandvars(cfg["tmp_root"])) if p and cfg["fence_private"]]
+    return {"FORGE_FENCE_PRIVATE": "\n".join(dict.fromkeys(lines))} if lines else {}
+
+
+def fenced(env: dict) -> dict | None:
+    """env with the network fence first on PYTHONPATH, and there once; None when a Python started with it is not fenced (the file is missing or broken: Python only prints that and runs on)."""
+    env = {**env, "PYTHONPATH": os.pathsep.join(filter(None, [str(FENCE), os.pathsep.join(p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p != str(FENCE))]))}
     try:
-        p = subprocess.Popen([*shlex.split(cmd), *extra], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", env={**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+        r = subprocess.run([sys.executable, "-c", FENCE_PROBE], env=env, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=60).stderr
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return env if "forge fence: refused 192.0.2.1" in r else None
+
+
+def fence_env(cwd: Path, env: dict) -> dict:
+    """env for a command (run) or a Claude session (run_loop.launch) started in cwd: with `fence = true` in the main repo's forge.toml the fence's settings are added, else it is env as given. FenceDown when the fence cannot be put up."""
+    if fence_on(cwd) and (env := fenced({**env, **private_env(cwd)})) is None:
+        raise FenceDown(f"forge fence: {FENCE / 'sitecustomize.py'} is missing or broken")
+    return env
+
+
+def run(cmd: str, cwd: Path, extra=(), timeout=None) -> tuple[int, str]:
+    """Run a configured command (no shell); return (exit code, UTF-8 output). Over timeout seconds it is killed with its children: TimeoutError. No .pyc: a same-size file swapped within a second would run stale bytecode. With `fence = true` in the main repo's forge.toml it runs fenced, or not at all: then the exit is 1, and the scratch() around it raises FenceDown."""
+    try:
+        env = fence_env(cwd, {**os.environ, "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"})
+    except FenceDown as exc:
+        NOT_RUN.append(f"{exc}, so this was not run: {cmd}")
+        return 1, NOT_RUN[-1]
+    try:
+        p = subprocess.Popen([*shlex.split(cmd), *extra], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", env=env)
     except OSError as exc:
         return 127, str(exc)
     try:
@@ -113,46 +199,119 @@ def _path(p: str) -> str:
     return re.sub(r"^(\./)+", "", p.replace("\\", "/")).rstrip("/").lower()  # Windows paths ignore case
 
 
+@functools.cache
+def _meet(x: str, y: str) -> bool:
+    """Is there a file path both globs match? Both are read side by side, one path character at a time; fnmatch itself judges each character. The characters named in either glob and their neighbours are enough:
+    every range starts or ends at one. No file name holds * or ?, and no path starts or ends with a slash or has two in a row."""
+    a, b = (re.findall(r"\[!?+\]?+[^\]]*\]|.", p, re.S) for p in (x, y))  # one piece per character or [set], cut where fnmatch cuts
+    chars = {chr(ord(c) + d).lower() for c in x + y for d in (-1, 0, 1)} - set("*?\\")
+    todo = [(0, 0, True)]  # pieces of a and of b used up, and: is a slash not allowed here (the start, or after a slash)
+    seen = set(todo)
+    for i, j, slash in todo:
+        if (i, j, slash) == (len(a), len(b), False):
+            return True
+        step = {(i + 1, j, slash)} if a[i : i + 1] == ["*"] else set()
+        step |= {(i, j + 1, slash)} if b[j : j + 1] == ["*"] else set()
+        if i < len(a) and j < len(b):
+            step |= {(i + (a[i] != "*"), j + (b[j] != "*"), c == "/") for c in chars if not (slash and c == "/") and matches(c, [a[i]]) and matches(c, [b[j]])}
+        todo += step - seen
+        seen |= step
+    return False
+
+
+def _covered(path: str, globs) -> bool:
+    """Is this real file (never read as a glob or a folder) one of the risk paths, matched by one, or under one?"""
+    p = _path(path)
+    return any(p == g or matches(p, [g]) or p.startswith(g + "/") for g in map(_path, globs))
+
+
+def _reads(p: str) -> list[str]:
+    """The globs a risk path stands for: itself and, for a folder, what is under it. Only the text is known: a name with * or ? is no folder, one with an extension (a.css, not .github or v0.6) is a file unless
+    it is written with a slash at its end, and any other name (README too) may be a folder, so it keeps the lock."""
+    q = _path(p)
+    file = set(q) & set("*?") or re.search(r"[^/]\.[a-z0-9]*[a-z][a-z0-9]*$", q) and p[-1:] not in ("/", "\\")
+    return [q] if file else [q, glob.escape(q) + "/?*"]
+
+
 def _pairs(a: dict, b: dict) -> list[tuple[str, str]]:
-    """The risk paths of a and b that overlap: the same path, a glob matching the other, or a directory holding it."""
-    return [(x, y) for x in map(_path, a["risk_paths"]) for y in map(_path, b["risk_paths"]) if x == y or matches(x, [y]) or matches(y, [x]) or x.startswith(y + "/") or y.startswith(x + "/")]
+    """The risk paths of a and b that overlap: some path is covered by both (see _reads), or one's text is covered by the other."""
+    both = [(x, y, _path(x), _path(y)) for x in a["risk_paths"] for y in b["risk_paths"]]
+    return [(p, q) for x, y, p, q in both if _covered(p, [q]) or _covered(q, [p]) or set(p + q) & set("*?[") and any(_meet(g, h) for g in _reads(x) for h in _reads(y))]
 
 
 @contextlib.contextmanager
 def scratch(repo: Path, name: str, sha: str):
-    """A detached worktree at sha under .claude/worktrees/, removed afterwards."""
+    """A detached worktree at sha under .claude/worktrees/, removed afterwards. FenceDown at its end when run() left a command in it unrun: a check, a probe or a gate then errs, whichever exit it read."""
     path = repo / ".claude" / "worktrees" / f"forge-{name}"
     git(repo, "worktree", "remove", "--force", str(path), check=False)
     git(repo, "worktree", "add", "-q", "--detach", "-f", str(path), sha)
+    NOT_RUN.clear()
     try:
         yield path
+        if NOT_RUN:
+            raise FenceDown(NOT_RUN[0])
     finally:
         git(repo, "worktree", "remove", "--force", str(path), check=False)
         git(repo, "worktree", "prune", check=False)
 
 
-def one_at_a_time(cmd: str, cwd: Path, timeout=None) -> tuple[int, str]:  # (exit, output) of a seam run, one at a time on the box
-    k = (
-        ctypes.windll.kernel32 if os.name == "nt" else None
-    )  # v0.6.31 (11-27: three whole-suite collections at once held 6.5 GB): a named mutex the OS frees if its holder dies; v0.6.32: seam runs too; v0.6.43: the test count is gone, seam runs keep the lock
+@contextlib.contextmanager
+def box_lock():
+    """The machine-wide test lock, held for the body (off Windows there is none, so nothing waits). v0.6.31 (11-27: three whole-suite collections at once held 6.5 GB): a named mutex the OS frees if its holder dies; v0.6.32: seam runs too; v0.6.43: the test count is gone, seam runs keep the lock."""
+    k = ctypes.windll.kernel32 if os.name == "nt" else None
     lock = k and k.CreateMutexW(None, False, "Global\\forge-count-tests")
     try:
         lock and k.WaitForSingleObject(lock, 0xFFFFFFFF)
-        return run(cmd, cwd, timeout=timeout)
+        yield
     finally:
         lock and (k.ReleaseMutex(lock), k.CloseHandle(lock))
+
+
+def one_at_a_time(cmd: str, cwd: Path, timeout=None, steps: dict | None = None) -> tuple[int, str]:  # (exit, output) of a seam run, one at a time on the box; the seconds waited for the lock are added to steps["lock_wait"]
+    t0 = time.monotonic()
+    with box_lock():
+        if steps is not None:
+            steps["lock_wait"] = round(steps.get("lock_wait", 0.0) + time.monotonic() - t0, 1)
+        return run(cmd, cwd, timeout=timeout)
 
 
 TEST_DEF, TEST_FILE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test\w*)", re.M), re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", re.I)  # v0.6.43 (12-12 review): any case, as Windows paths
 
 
+def diff_pairs(repo: Path, base: str, head: str) -> list[tuple[str, str]]:
+    """Each changed file as (path on base, path on head); "" where it is not there."""
+    return [("" if r[0][0] == "A" else r[1], "" if r[0][0] == "D" else r[-1]) for r in (x.split("\t") for x in git(repo, "diff", "-M", "--name-status", base, head, "--").splitlines())]
+
+
 def tests_removed(repo: Path, base: str, head: str, cfg: dict) -> tuple[list[str], list[str]]:
     """v0.6.43: the check's test guard, read from the diff (no pytest collection: two were 36% of check time, 1.6-2.3 GB each, and 10 of 11 alarms were a killed one read as 0). Over the changed test files (test_globs, named test_*.py or *_test.py in any case) the `def test*` count on head is not below base's, and no test file is deleted or renamed away; else each file whose count fell is named. 12-12 review: definitions are counted, not names, so a renamed test passes, a test moved to another changed test file is kept and a method gone from one of two classes is seen. A line regex, not ast: it reads a head that does not parse. Known gaps: a cut parametrize case (the def stays), and a removal netted out by a new test in the set. Returns ("file (N -> M test defs)", the changed test files)."""
     test = lambda p: bool(p and matches(p, cfg["test_globs"]) and TEST_FILE.search(p))  # noqa: E731
-    pairs = [(o, n) for o, n in (("" if r[0][0] == "A" else r[1], "" if r[0][0] == "D" else r[-1]) for r in (x.split("\t") for x in git(repo, "diff", "-M", "--name-status", base, head, "--").splitlines())) if test(o) or test(n)]
+    pairs = [(o, n) for o, n in diff_pairs(repo, base, head) if test(o) or test(n)]
     got = [(o or n, *(len(TEST_DEF.findall(git(repo, "show", f"{sha}:{p}"))) if test(p) else 0 for sha, p in ((base, o), (head, n))), test(o) and not test(n)) for o, n in pairs]
     fell = [f"{p} ({a} -> {b} test defs)" for p, a, b, gone in got if b < a or gone]
     return fell if any(g[3] for g in got) or sum(g[2] for g in got) < sum(g[1] for g in got) else [], sorted({p for pair in pairs for p in pair if test(p)})
+
+
+# kit-check-names-weakened-tests: (skip or expected-failure marks and calls, an assertion), each on a line that is not a comment; skipif, skipIf and skipUnless never match
+PY_WEAK = re.compile(r"^(?!\s*#).*?(\bmark\.(?:skip|xfail)\b|\bpytest\.(?:skip|xfail)\(|\bunittest\.(?:skip|expectedFailure)\b)"), re.compile(r"^(?!\s*#)(?:.*[:;])?\s*assert\b|^(?!\s*#).*\bassert[A-Z_]\w*\(")
+JS_WEAK = re.compile(r"^(?!\s*(?://|/?\*)).*?(\b(?:it|test|describe)\.skip\(|\bxit\()"), re.compile(r"^(?!\s*(?://|/?\*)).*\bexpect\(")
+JS_FILE = re.compile(r"\.[cm]?[jt]sx?$", re.I)
+
+
+def tests_weakened(repo: Path, base: str, head: str, cfg: dict) -> list[str]:
+    """The test files of base (renamed ones too) that the diff switches off or thins out: "file: adds mark.skip" for a skip or expected-failure mark or call on an added line, "file: fewer assertions (N -> M lines)". Read from the diff, no collection; it fails no card, it sends the card to a reviewer."""
+    out = []
+    for o, n in diff_pairs(repo, base, head):
+        kinds = [JS_WEAK if JS_FILE.search(p) else PY_WEAK if TEST_FILE.search(p) else None for p in (o, n) if p and matches(p, cfg["test_globs"])]
+        if len(kinds) < 2 or None in kinds:  # a new or deleted file (tests_removed names the deleted), or no test file
+            continue
+        skip, check = kinds[1]
+        added = [x[1:] for x in git(repo, "diff", "-M", "-U0", "--text", "--no-color", "--no-ext-diff", base, head, "--", *{o, n}).split("\n") if x[:1] == "+" and x[:4] != "+++ "]
+        if marks := sorted({m[1].rstrip("(") for x in added if (m := skip.search(x))}):
+            out.append(f"{n}: adds {', '.join(marks)}")
+        a, b = (sum(bool(check.search(x)) for x in git(repo, "show", f"{sha}:{p}").split("\n")) for sha, p in ((base, o), (head, n)))
+        out += [f"{n}: fewer assertions ({a} -> {b} lines)"] if b < a else []
+    return out
 
 
 def alive(pid: int) -> bool:
@@ -215,17 +374,18 @@ def twice(fn, key: str, steps: dict, reruns: dict, memory: dict | None = None):
 
 def stale(lock: Path, limit_s: float) -> bool:
     """One rule for a pid lock (run_loop.pid, gates/LOCK, runner.pid; a bare pid or JSON with "pid"): stale when its owner is dead, or the lock is older than the longest life its owner can have (a reused pid is alive but not it), or it is
-    unreadable and not just being written."""
+    unreadable and not just being written. Also when the pid's process started after the lock was written: a reused pid, with or without a reboot. A start time that cannot be read (born: inf) says nothing."""
     try:
-        text, age = lock.read_text(encoding="utf-8").strip(), time.time() - lock.stat().st_mtime
+        text, written = lock.read_text(encoding="utf-8").strip(), lock.stat().st_mtime
     except OSError:
         return False
+    age = time.time() - written
     try:
         pid = json.loads(text)
         pid = int(pid["pid"] if isinstance(pid, dict) else pid)
     except (ValueError, KeyError, TypeError):
         return age > 10
-    return age > limit_s or age > uptime_s() or not alive(pid)
+    return age > limit_s or age > uptime_s() or not alive(pid) or written < born(pid) < float("inf")
 
 
 def uptime_s() -> float:
@@ -233,8 +393,6 @@ def uptime_s() -> float:
     became msedgewebview2.exe; the runner sat busy for 41 minutes until the driver moved the lock)."""
     try:
         if os.name == "nt":
-            import ctypes
-
             k32 = ctypes.windll.kernel32
             k32.GetTickCount64.restype = ctypes.c_ulonglong
             return k32.GetTickCount64() / 1000
@@ -274,7 +432,9 @@ MAIN_REDS = "main_reds.json"  # v0.6.12 (R3): {"reds": {test id: {first_seen, la
 
 
 def failed_ids(out: str) -> set[str]:
-    """The failing ids a pytest run printed (v0.6.12 (R4) RED_LINE: -rfE summary lines, xdist progress and crashed workers, uncollectable files; a parametrized id may hold spaces, the " - " message is cut). Empty when it printed none (a timeout, a crash before any summary): the gate then records the log's tail."""
+    """The failing ids a pytest run printed (v0.6.12 (R4) RED_LINE: -rfE summary lines, xdist progress and crashed workers, uncollectable files; a parametrized id may hold spaces, the " - " message is cut). Empty when it printed none (a timeout, a crash before any summary): the gate then records the log's tail. FenceDown for a command that was not run: the gate rewrites main_reds.json on these ids before its scratch() ends."""
+    if out in NOT_RUN:
+        raise FenceDown(out)
     return {x.strip() for m in RED_LINE.finditer(out) for x in m.groups() if x and x.strip()}
 
 
@@ -290,7 +450,7 @@ def main_reds(repo: Path, base: str = "", add=(), drop=()) -> dict:
     reds = dict(r) if isinstance(data, dict) and isinstance(r := data.get("reds"), dict) else {}
     if add or drop:
         reds = {i: v for i, v in sorted({**reds, **{i: {"first_seen": (reds.get(i) or {}).get("first_seen") or now, "last_seen": now, "base_sha": base} for i in add}}.items()) if i not in drop}
-        (tmp := state_dir(repo) / f"{MAIN_REDS}.tmp").write_text(json.dumps({"reds": reds}, ensure_ascii=False, indent=1), encoding="utf-8")
+        write_synced(tmp := state_dir(repo) / f"{MAIN_REDS}.tmp", json.dumps({"reds": reds}, ensure_ascii=False, indent=1))
         os.replace(tmp, state_dir(repo) / MAIN_REDS)
     return reds
 
@@ -303,7 +463,7 @@ def probe(repo: Path, slug: str, prop: str, cfg: dict, claims=()) -> dict:
             bad = claims_failed(wt, claims, cfg["suite_timeout_min"] * 60)
             files = overlay(repo, wt, git(repo, "merge-base", main, head), head, cfg) if head else []
             code = run(prop, wt, timeout=cfg["suite_timeout_min"] * 60)[0]
-    except TimeoutError as exc:
+    except (TimeoutError, FenceDown) as exc:
         return {"passes_on_base": None, "error": str(exc), "base_sha": main, "overlay": [], "claims_failed": []}
     return {"passes_on_base": code == 0, "exit": code, "base_sha": main, "overlay": files, "claims_failed": bad}
 
@@ -317,16 +477,20 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
     limit = cfg["suite_timeout_min"] * 60  # every run of the check has the suite's timeout
     seam = (cfg.get("seam_cmd") or "").replace("{base}", base).replace("{head}", head)
     pins = f"{cfg['full_cmd']} {' '.join(cfg['pin_tests'])}" if cfg["pin_tests"] and any(matches(p, cfg["pin_paths"]) for p in git(repo, "diff", "--no-renames", "--name-only", f"{base}...{head}", "--").splitlines()) else ""
-    seam_head, seam_main, pin_head, steps, reruns, memory, t0 = set(), set(), set(), {}, {}, {}, time.monotonic()
+    seam_head, seam_main, pin_head, steps, reruns, memory, t0 = set(), set(), set(), {"lock_wait": 0.0}, {}, {}, time.monotonic()
+    started = datetime.datetime.now().isoformat(timespec="seconds")
     lap = lambda step, value=None: steps.update({step: max(round(time.monotonic() - t0 - sum(steps.values()), 1), 0.0)}) or value  # noqa: E731  # v0.6.10 (H, row 11): each step's seconds since the one before
     killed = lambda key, why: f"killed under memory: {key} red on both runs ({' then '.join(memory[key])}); a rerun, not a fix round" if all(memory.get(key, [""])) else why  # noqa: E731  # v0.6.43
-    removed, scoped = lap("test_diff", tests_removed(repo, base, head, cfg))
+    (removed, scoped), weakened = lap("test_diff", (tests_removed(repo, base, head, cfg), tests_weakened(repo, base, head, cfg)))
     types, tcmd, tbase = None, cfg.get("type_cmd") or "", cfg.get("type_baseline", 0)  # kit-check-runs-types: the card's own type check
     try:
+        with scratch(repo, f"seam-{slug}", head) if seam else contextlib.nullcontext() as wt:  # a worktree of its own: a file done_when leaves cannot turn the seam green (a gate leans on that pass), nor one the seam leaves done_when
+            seam_exit, seam_out = lap("seam_head", twice(lambda: one_at_a_time(seam, wt, limit, steps), "seam_head", steps, reruns, memory)) if seam else (0, "")
+            if seam_exit and (seam_head := failed_ids(seam_out)):  # v0.6.9 (W17 5): the same picks on base, without the card's tests
+                seam_main = failed_ids(lap("seam_base", (git(wt, "checkout", "-q", "--detach", "-f", base), one_at_a_time(seam, wt, limit, steps))[1])[1])
         with scratch(repo, f"check-{slug}", head) as wt:
             lap("worktree")
             head_exit = lap("property_head", twice(lambda: run(prop, wt, timeout=limit), "property_head", steps, reruns, memory)[0])
-            seam_exit, seam_out = lap("seam_head", twice(lambda: one_at_a_time(seam, wt, limit), "seam_head", steps, reruns, memory)) if seam else (0, "")
             pin_exit, pin_out = lap("pins_head", run(pins, wt, timeout=limit)) if pins else (0, "")  # v0.6.27 (R1b): the card that moves a count re-pins it, before the gate finds it
             import_root = lap("import", run(cfg["import_cmd"], wt, timeout=limit)[1].strip().splitlines()[-1:]) if cfg["import_cmd"] else []
             import_ok = not cfg["import_cmd"] or bool(import_root) and inside(Path(import_root[0]).resolve(), [wt.resolve()])
@@ -334,8 +498,6 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
             lap("checkout_base", git(wt, "checkout", "-q", "--detach", "-f", base))
             if types and (types["head"] is None or types["head"] > tbase):  # kit-check-runs-types: over the baseline (or unread), main's count decides; before the card's tests go over it
                 types["base"] = lap("types_base", type_count(tcmd, wt, limit))
-            if seam_exit and (seam_head := failed_ids(seam_out)):  # v0.6.9 (W17 5): the same picks on base, before the card's tests go over it
-                seam_main = failed_ids(lap("seam_base", one_at_a_time(seam, wt, limit))[1])
             pin_main = failed_ids(lap("pins_base", run(pins, wt, timeout=limit))[1]) if pin_exit and (pin_head := failed_ids(pin_out)) else set()  # main's pins, before the card's tests go over it
             bad = lap("claims", claims_failed(wt, claims, limit))
             lap("overlay", overlay(repo, wt, base, head, cfg))
@@ -355,20 +517,21 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
         reasons += [f"test functions removed on head: {', '.join(removed[:8])}" + (f" and {len(removed) - 8} more" if len(removed) > 8 else "")] if removed else []  # v0.6.43: was the collect-only count
         if not import_ok:
             reasons.append(f"code imports from {import_root[:1]}, not from the card's worktree")
-    except TimeoutError as exc:
-        reasons, head_exit, base_exit, import_root = ([f"timed out: {exc}"], None, None, [])
+    except (TimeoutError, FenceDown) as exc:
+        reasons, head_exit, base_exit, import_root = ([f"timed out: {exc}" if isinstance(exc, TimeoutError) else str(exc)], None, None, [])
     if claimed and git(repo, "rev-parse", claimed, check=False) != base:
         reasons.append(f"base {claimed[:12]} is not where the card left {cfg['main']} ({base[:9]})")
     changed = git(repo, "diff", "--no-renames", "--name-only", f"{base}...{head}", "--").splitlines()
     only_base = len(reasons) == 1 and reasons[0].startswith("property passes on base")  # green on head, no other fault
     code = [p for p in changed if not matches(p, cfg["test_globs"]) or Path(p).name == "conftest.py"] if only_base else []  # product files and conftest.py
-    tests_only = only_base and bool(changed) and not code and bool(risk_paths) and all(matches(p, cfg["test_globs"]) and Path(p).name != "conftest.py" for p in risk_paths)  # kit-tests-only-land; v0.6.51 review B1: only a card that declares test paths only goes to the gate
+    tests_only = only_base and bool(changed) and not code and bool(risk_paths) and all(matches(p, cfg["test_globs"]) and Path(p).name != "conftest.py" for p in risk_paths)  # v0.6.51 review B1: only a card that declares test paths only
     if tests_only:  # v0.6.9 (W17): green on head and nothing but tests changed
         reasons = []
     elif code:  # v0.6.26 (11-26 pf-gx3d-controls-card: 2,194 lines of product code parked as "tests only")
         reasons = [f"done_when does not test the change: it passes on {cfg['main']} with the card's tests laid over it, but {len(code)} non-test file(s) changed ({', '.join(code[:3])}); name the card's own tests in done_when"]
     elif only_base:  # a diff inside the tests whose card declares code paths (or none): a builder that wrote only tests does not finish a code card
         reasons = [f"tests only: the card names code paths (or none) but card/{slug} changes tests only, and done_when passes on {cfg['main']} with them laid over it; build the change, or merge the branch by hand (git merge --no-ff card/{slug})"]
+    outside = [p for p in changed if not _covered(p, risk_paths)]  # K15-2: none declared, all
     out = {
         "slug": slug,
         "ok": not reasons,
@@ -380,16 +543,19 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
         "reruns": reruns,
         "under_memory": memory,  # v0.6.43: the signs of the RAM guard per rerun key
         "tests_removed": removed,
+        "tests_weakened": weakened,
         "count_scope": {"mode": "diff", "why": "def test* lines of the changed test files, base against head (v0.6.43: no collection)", "files": scoped},
         "import_root": import_root[:1],
         "seam_red_on_main": sorted(seam_head & seam_main),  # for the nightly card: no gate runs seam picks, so main carries these until a card fixes them
-        "tier": "high" if board_tier == "high" else tier(repo, base, head, cfg)["tier"],
-        "outside_risk_paths": [p for p in changed if not _pairs({"risk_paths": [p]}, {"risk_paths": risk_paths})],  # K15-2: none declared, all
+        "tier": "high" if board_tier == "high" or outside or weakened else tier(repo, base, head, cfg)["tier"],  # kit-outside-paths-review: a diff outside its risk_paths, or one that weakens a test, is reviewed
+        "outside_risk_paths": outside,
+        "started": started,
+        "ended": datetime.datetime.now().isoformat(timespec="seconds"),
         "steps": {**steps, "total": round(time.monotonic() - t0, 1)},  # a timed-out check has the steps it finished
+        **({"seam_cmd": cfg["seam_cmd"]} if "seam_head" in steps else {}),  # the command seam_head ran, as forge.toml had it: a gate leaves out only that very one (gate.seam_passed)
         **({"types": types} if types else {}),  # kit-check-runs-types: head, base (run only over the baseline), baseline
     }  # the board only raises it
-    (state_dir(repo) / "checks").mkdir(parents=True, exist_ok=True)
-    (state_dir(repo) / "checks" / f"{slug}.json").write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
+    put(repo, "checks", slug, out)
     return out
 
 
@@ -405,10 +571,16 @@ def ledger_line(repo: Path, card: dict, res: dict, cfg: dict) -> dict:
         if not matches(path, cfg["harness_globs"]) and added != "-":
             product += int(added) + int(deleted)
     out = {"card": card["slug"], **{k: card.get(k) for k in LEDGER_KEYS}}
+    out |= {"readers": card["readers"]} if card.get("readers") else {}  # what the readers before the first review found; only on a card that had some
+    out |= {"second_pass": card["second_pass"]} if card.get("second_pass") else {}  # what the second builder repaired; only on a card that had or skipped the pass
     rec = record(repo, "checks", card["slug"])
     out["tier"], out["tests_only"] = rec.get("tier") or out["tier"], bool(rec.get("tests_only"))  # the tier the check decided, not the board's
     wall = round((datetime.datetime.now() - datetime.datetime.fromisoformat(card["started"])).total_seconds() / 60, 1) if card.get("started") else None  # first launch to merge
     out["minutes"] = wall if card.get("work_min") is None else float(card["work_min"])  # board.move sums building and checking spans; none recorded: the wall span
+    date = datetime.datetime.now().isoformat(timespec="seconds")
+    if first := card.get("released_first"):  # a card from before board.py kept its release has none of the three
+        span = datetime.datetime.fromisoformat(date) - datetime.datetime.fromisoformat(first)
+        out |= {"released": card.get("released"), "released_first": first, "release_to_land_min": round(span.total_seconds() / 60, 1)}
     return {
         **out,
         "waited_minutes": None if wall is None or out["minutes"] is None else round(max(wall - out["minutes"], 0), 1),
@@ -419,7 +591,7 @@ def ledger_line(repo: Path, card: dict, res: dict, cfg: dict) -> dict:
         "gate": res["gate"],
         "flaky": res.get("flaky") or [],
         "quarantined": res.get("quarantined") or [],
-        "date": datetime.datetime.now().isoformat(timespec="seconds"),
+        "date": date,
     }
 
 
@@ -445,6 +617,8 @@ def _branch(card: dict) -> str:
 
 def cleanup(repo: Path, card: dict, keep_branch: bool = False) -> None:
     """Remove the card's worktree (named, on its branch, or a worktree-* at its tip), that branch, card/<slug>."""
+    if repo in PLAIN:  # no git, so nothing of the card's to remove
+        return
     norm = lambda p: os.path.normcase(str(Path(p).resolve()))  # noqa: E731
     tip, wanted = (git(repo, "rev-parse", _branch(card), check=False), str(card.get("worktree") or ""))
     if not norm(wanted or repo).startswith(norm(repo / ".claude" / "worktrees") + os.sep):
@@ -482,11 +656,23 @@ def put(repo: Path, kind: str, slug: str, rec, text: bool = False) -> None:
     (state_dir(repo) / kind / f"{slug}.{'diff' if text else 'json'}").write_text(body, encoding="utf-8", newline="")
 
 
-def review(repo: Path, slug: str, head: str, verdict: str, blockers: int, mediums: int, model: str) -> dict:
-    """Record one review of the card's commit in forge/reviews/; merge needs an accepting one for a high tier."""
-    rec = {"slug": slug, "head_sha": git(repo, "rev-parse", head), "verdict": verdict, "blockers": blockers, "mediums": mediums, "model": model, "date": datetime.datetime.now().isoformat(timespec="seconds")}
+def review(repo: Path, slug: str, head: str, verdict: str, blockers: int, mediums: int, model: str, tier_: str = "", round_: int = 0) -> dict:
+    """Record one review of the card's commit in forge/reviews/ (the card's last one; merge needs an accepting one for a high tier) and in forge/verdicts/, which keeps every one: a file per round, commit and verdict, so a command run twice is one record."""
+    tier_ = tier_ or record(repo, "checks", slug, True).get("tier") or "high"
+    rec = {"slug": slug, "head_sha": git(repo, "rev-parse", head), "round": round_, "tier": tier_, "verdict": verdict, "blockers": blockers, "mediums": mediums, "model": model, "date": datetime.datetime.now().isoformat(timespec="seconds")}
     put(repo, "reviews", slug, rec)
+    put(repo, "verdicts", f"{slug}-r{round_}-{rec['head_sha'][:9]}-{verdict}", rec)
     return rec
+
+
+def verdicts(repo: Path, since: str = "") -> dict:
+    """The reviews recorded in forge/verdicts/ since a date, counted per tier and verdict."""
+    out = {t: dict.fromkeys(VERDICTS, 0) for t in ("high", "low")}
+    for path in (state_dir(repo) / "verdicts").glob("*.json"):
+        rec = record(repo, "verdicts", path.stem, True)
+        if rec and rec["date"] >= since:
+            out[rec["tier"]][rec["verdict"]] += 1
+    return out
 
 
 def accepted(rv: dict, head: str) -> bool:
@@ -581,7 +767,7 @@ def advance_run(repo: Path, aid: str, a, cfg: dict) -> int:
     path = advance_path(repo, aid)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps({**out, "advance": aid}, ensure_ascii=False), encoding="utf-8", newline="")
+    write_synced(tmp, json.dumps({**out, "advance": aid}, ensure_ascii=False), newline="")
     os.replace(tmp, path)
     return code
 
@@ -636,8 +822,7 @@ def land(repo: Path, slug: str, gate: str, cfg: dict) -> tuple[int, dict]:
         with contextlib.suppress(KeyError):  # merged, but a crash before the board moved it
             move(repo, slug, "done", "merged (landed earlier)")
         return 0, {"merged": True, "already": True, "cards": [slug]}
-    names = [gate] if gate else sorted((p.name for p in (state_dir(repo) / "gates").glob("g*")), reverse=True)
-    for name in names:
+    for name in [gate] if gate else sorted((p.name for p in (state_dir(repo) / "gates").glob("g*")), reverse=True):
         res = read_json(state_dir(repo) / "gates" / name / "result.json", {}, FileNotFoundError)
         if res.get("status") == "green" and slug in [c["slug"] for c in res["included"]]:
             code, out = merge(repo, name, cfg)
@@ -647,8 +832,50 @@ def land(repo: Path, slug: str, gate: str, cfg: dict) -> tuple[int, dict]:
     return 1, {"merged": False, "reason": f"no green gate includes {slug}"}
 
 
+def not_the_batch(repo: Path, res: dict) -> str:
+    """What makes the tested commit other than the gate's base plus the kit's own merge of each included card, in order; "" when nothing does."""
+    base = at = res["base_sha"]
+    chain = git(repo, "rev-list", "--reverse", "--first-parent", f"{base}..{res['tested_sha']}").split()
+    for card in res["included"]:
+        head = card.get("head_sha") or ""
+        if card.get("merge") == "uptodate" and ok(repo, "merge-base", "--is-ancestor", head, base):
+            continue
+        sha = chain.pop(0) if chain and card.get("merge") == "merged" else ""
+        parents, _, body = git(repo, "log", "-1", "--format=%P%n%B", sha).partition("\n") if sha else ("", "", "")
+        if parents.split() != [at, head] or [x for x in body.splitlines() if x.startswith("Card:")] != [f"Card: {card['slug']}"]:
+            return f"no merge of {card['slug']} at {head[:9]} where the result says"
+        if git(repo, "merge-tree", "--write-tree", at, head, check=False) != git(repo, "rev-parse", f"{sha}^{{tree}}"):  # the right parents, other files
+            return f"the merge of {card['slug']} holds more or less than its two sides"
+        at = sha
+    return f"{len(chain)} commit(s) no card made" if chain else "" if at == res["tested_sha"] else "it is not named by its full sha"
+
+
+def fast_forward(repo: Path, main: str, base: str, tested: str) -> str:
+    """Move main from base to tested, in its folder too when that is on main; "" when done, else why not (nothing has moved). git keeps an uncommitted edit to a file the landing leaves alone, but overwrites a staged file whose name differs from a landed one only in letter case, or that stands where the landing puts a folder (or the other way round): those count as the same file."""
+    state = Path(git(repo, "rev-parse", "--absolute-git-dir"))
+    rebased = [p.read_text(encoding="utf-8", errors="replace").strip() for p in state.glob("rebase-*/head-name")]  # HEAD is detached in a rebase, which ends by moving its branch
+    if git(repo, "symbolic-ref", "--short", "-q", "HEAD", check=False) != main and f"refs/heads/{main}" not in rebased:
+        git(repo, "update-ref", f"refs/heads/{main}", tested, base)
+        return ""
+    diff = ("diff", "--no-renames", "--name-only", "-z")  # --no-renames: a renamed file counts under both of its names
+    got = [_git(repo, x) for x in (("ls-files", "-u", "-z"), (*diff, "--"), (*diff, "--cached", "--"), (*diff, base, tested, "--"))]  # not git(): its strip() eats a first path's leading space
+    unmerged, folder, index, landed = ({*r.stdout.split("\0")} - {""} for r in got)
+    if half := [n for n in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply") if (state / n).exists()] + ["unmerged index entries"] * bool(unmerged):
+        return f"main's working tree has a half-finished git operation: {', '.join(half)}"
+    if failed := [r.stderr.strip() for r in got if r.returncode]:  # no list is not an empty list
+        return f"main's working tree could not be compared with this landing: {failed[0]}"
+    over = lambda paths: {p[:i] for p in map(str.casefold, paths) for i in range(1, len(p) + 1) if p[i : i + 1] in ("", "/")}  # noqa: E731  # each path and every folder above it
+    files, folders = {p.casefold() for p in landed}, over(landed)
+    if both := sorted(p for p in folder | index if p.casefold() in folders or over([p]) & files):
+        return f"main's working tree has uncommitted changes in files this landing changes: {', '.join(both[:5])}" + (f", and {len(both) - 5} more" if len(both) > 5 else "")
+    r = _git(repo, ("merge", "--ff-only", "--no-autostash", "-q", tested))  # an autostash would unstage and rewrite the edits
+    return f"git refused the fast-forward of main: {(r.stderr + r.stdout).strip()}" if r.returncode else ""
+
+
 def merge(repo: Path, gate: str, cfg: dict) -> tuple[int, dict]:
     """Move main to a green gate's tested commit. Exit 1: refused; exit 3: main moved, gate again."""
+    from board import HELD, load
+
     if (res := read_json(state_dir(repo) / "gates" / gate / "result.json", ..., FileNotFoundError)) is ...:  # a null file is not missing
         return 1, {"merged": False, "reason": f"no result for gate {gate}"}
     base, tested, main = res.get("base_sha"), res.get("tested_sha"), cfg["main"]
@@ -656,24 +883,25 @@ def merge(repo: Path, gate: str, cfg: dict) -> tuple[int, dict]:
         return 1, {"merged": False, "reason": f"gate is {res.get('status')}; a red batch never merges"}
     if not ok(repo, "merge-base", "--is-ancestor", base, tested):
         return 1, {"merged": False, "reason": "tested commit does not descend from the gate's base"}
+    if why := not_the_batch(repo, res):
+        return 1, {"merged": False, "reason": f"the tested commit is not the gate's base plus the merges of its cards: {why}"}
     for card in res["included"]:
         if why := needs_review(repo, card, base, cfg):
             return 1, {"merged": False, "reason": why}
     lock = state_dir(repo) / DRIVER_LANDING  # v0.6.24 (R3): a live driver landing lands first; this gate waits for it up to 8 minutes, then gates again (11-26: gate merges moved pf main under batch-a twice)
-    if all(lock.exists() and not stale(lock, 4 * 3600) and not time.sleep(10) for _ in range(48)):
+    busy = all(lock.exists() and not stale(lock, 4 * 3600) and not time.sleep(10) for _ in range(48))
+    status = {c["slug"]: c["status"] for c in load(repo)}  # read after that wait, and before any "gate again": a new gate would move the card
+    if held := [f"{c['slug']} is on hold ({status[c['slug']]})" for c in res["included"] if status.get(c["slug"]) in HELD]:  # the tested commit holds its code: the batch cannot land without it
+        return 1, {"merged": False, "reason": f"{', '.join(held)}; the gate's commit holds its code, so nothing of it lands"}
+    if busy:
         return 3, {"merged": False, "regate": True, "reason": f"a driver landing runs ({DRIVER_LANDING}); gate again"}
     if git(repo, "rev-parse", main) != base:
         return 3, {"merged": False, "regate": True, "reason": "main moved during the gate; gate again"}
     if moved := [c["slug"] for c in res["included"] if (tip := git(repo, "rev-parse", "-q", "--verify", f"refs/heads/{_branch(c)}", check=False)) and tip != c["head_sha"]]:  # v0.6.46: landing the old head would close the card and lose the new one
         return 3, {"merged": False, "regate": True, "reason": f"card/{moved[0]} moved since the gate tested it; gate again"}
     lines = [ledger_line(repo, card, res, cfg) for card in res["included"]]  # before main moves: a failure leaves main alone
-    if git(repo, "symbolic-ref", "--short", "-q", "HEAD", check=False) == main:
-        if git(repo, "status", "--porcelain", "--untracked-files=no"):
-            return 1, {"merged": False, "reason": "main's working tree has uncommitted changes"}
-        git(repo, "merge", "--ff-only", "-q", tested)
-    else:
-        git(repo, "update-ref", f"refs/heads/{main}", tested, base)
-    state_dir(repo).mkdir(parents=True, exist_ok=True)
+    if why := fast_forward(repo, main, base, tested):
+        return 1, {"merged": False, "reason": why}
     with open(state_dir(repo) / "ledger.jsonl", "a", encoding="utf-8") as f:
         f.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
     errors = {}
@@ -687,48 +915,37 @@ def merge(repo: Path, gate: str, cfg: dict) -> tuple[int, dict]:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="close.py")
-    p.add_argument("--repo", default=".")
+    p.add_argument("--repo")
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("check")
-    c.add_argument("--slug", required=True)
-    for flag in ("--base", "--head"):  # the property comes from the board, never from the caller
-        c.add_argument(flag)
-    r = sub.add_parser("review")
-    r.add_argument("--slug", required=True)
-    r.add_argument("--head", required=True)
-    r.add_argument("--verdict", required=True, choices=("accept", "fix", "park"))
-    r.add_argument("--blockers", type=int, default=0)
-    r.add_argument("--mediums", type=int, default=0)
-    r.add_argument("--model", default="")
-    ad = sub.add_parser("advance")
-    st = sub.add_parser("advance-start")  # advance, detached; prints {"advance": id}
-    ar = sub.add_parser("advance-run")  # what advance-start launches
-    ar.add_argument("aid")
-    for x in (ad, st, ar):
-        x.add_argument("--slug", required=True)
-        x.add_argument("--base")
-        x.add_argument("--head")  # v0.6.12 (R2): the builder's HEAD
-        x.add_argument("--worktree", default="")
-        x.add_argument("--launches", type=int)
-        x.add_argument("--rounds", type=int)
-    st.add_argument("--wait", action="store_true", help="then wait up to --max seconds, as advance-wait does")
-    st.add_argument("--max", type=float, default=540)
-    sub.add_parser("advance-stop").add_argument("aid")
-    aw = sub.add_parser("advance-wait")
-    aw.add_argument("aid")
-    aw.add_argument("--max", type=float, default=540)
-    ld = sub.add_parser("land")
-    ld.add_argument("--slug", required=True)
-    ld.add_argument("--gate", default="")
-    sub.add_parser("rebase").add_argument("--slug", required=True)
+    cmds = {name: sub.add_parser(name) for name in ("check", "review", "verdicts", "advance", "advance-start", "advance-run", "advance-stop", "advance-wait", "land", "rebase")}
+    for names, flags, how in (  # advance-start: advance, detached; prints {"advance": id}. advance-run: what it launches
+        ("check review advance advance-start advance-run land rebase", "--slug", {"required": True}),
+        ("advance-run advance-stop advance-wait", "aid", {}),
+        ("check advance advance-start advance-run", "--base --head", {}),  # --head: the builder's HEAD (v0.6.12, R2). The property comes from the board, never from the caller
+        ("advance advance-start advance-run", "--worktree", {"default": ""}),
+        ("advance advance-start advance-run", "--launches --rounds", {"type": int}),
+        ("advance-start", "--wait", {"action": "store_true", "help": "then wait up to --max seconds, as advance-wait does"}),
+        ("advance-start advance-wait", "--max", {"type": float, "default": 540}),
+        ("review", "--head", {"required": True}),
+        ("review", "--verdict", {"required": True, "choices": VERDICTS}),
+        ("review", "--blockers --mediums --round", {"type": int, "default": 0}),  # --round: fix rounds before this review
+        ("review", "--tier", {"default": "", "choices": ("", "low", "high")}),  # not given: the check record's
+        ("review", "--model", {"default": ""}),
+        ("verdicts", "--since", {"default": ""}),
+        ("land", "--gate", {"default": ""}),
+    ):
+        for name, flag in ((n, f) for n in names.split() for f in flags.split()):
+            cmds[name].add_argument(flag, **how)
     a = p.parse_args(argv)
-    repo = repo_roots(Path(a.repo).resolve(), os.environ)[0]  # the main repo, even from a worktree
+    repo = plain_folder(a.repo) or repo_roots(Path(a.repo or ".").resolve(), os.environ)[0]  # the main repo, even from a worktree
     cfg = config(repo)
     if a.cmd == "check":
         out = check_slug(repo, a.slug, a.base, a.head, cfg)[1]
         code = 0 if out["ok"] else 1
     elif a.cmd == "review":
-        code, out = 0, review(repo, a.slug, a.head, a.verdict, a.blockers, a.mediums, a.model)
+        code, out = 0, review(repo, a.slug, a.head, a.verdict, a.blockers, a.mediums, a.model, a.tier, a.round)
+    elif a.cmd == "verdicts":
+        code, out = 0, verdicts(repo, a.since)
     elif a.cmd == "rebase":
         code, out = rebase(repo, a.slug, cfg)
     elif a.cmd == "advance":

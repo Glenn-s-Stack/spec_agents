@@ -20,12 +20,23 @@ const T = type => ({ type })
 const RUN = { type: 'object', required: ['output'], properties: { output: T('object'), exit: T('integer') } }
 const BUILD = { type: 'object', required: ['slug', 'base_sha', 'head_sha', 'blocked'], properties: {
   slug: T('string'), branch: T('string'), base_sha: T('string'), head_sha: T('string'), worktree: T('string'),
-  blocked: T(['string', 'null']), red_on_main: { type: 'array', items: T('string') } } }  // v0.6.12 (R5): ids the landing's selection fails that fail on the base too
+  blocked: T(['string', 'null']), red_on_main: { type: 'array', items: T('string') },  // v0.6.12 (R5): ids the landing's selection fails that fail on the base too
+  outside_edits: { type: 'array', items: { type: 'object', required: ['file', 'sentence'], properties: { file: T('string'), sentence: T('string') } } },  // changed outside risk_paths, with the property's sentence that requires it
+  outside_needed: { type: 'array', items: { type: 'object', required: ['file', 'reason'], properties: { file: T('string'), reason: T('string') } } } } }  // needed, but not the builder's to change
+// The second builder's reply: BUILD's fields and what it repaired; BUILD itself stays as every other builder call has it
+const SECOND = { ...BUILD, properties: { ...BUILD.properties, repairs: { type: 'array', items: { type: 'object', required: ['what', 'input'], properties: { what: T('string'), input: T('string') } } } } }
 const REVIEW = { type: 'object', required: ['verdict', 'findings', 'noticed'], properties: {
   verdict: { type: 'string', enum: ['accept', 'fix', 'park'] }, noticed: T('string'),
   findings: { type: 'array', items: { type: 'object', required: ['severity', 'what'], properties: {
     severity: { type: 'string', enum: ['blocker', 'medium', 'low'] }, score: T('integer'), where: T('string'),
-    what: T('string') } } } } }
+    what: T('string'), probe: T('string'), confirms: { type: 'array', items: T('string') } } } } } }  // probe: the text of the failing test that proves a blocker; confirms: labels of the readers' findings it reproduces
+const READ = { type: 'object', required: ['findings'], properties: { findings: { type: 'array', items: { type: 'object', required: ['where', 'what', 'evidence'],
+  properties: { where: T('string'), what: T('string'), evidence: T('string') } } } } }
+// What the readers before a first review are asked, one question each, in this order (forge.toml review_readers: how many)
+const QUESTIONS = [
+  'EVERY WAY IN. List each command, option, function, route and import path that reaches the changed behaviour, and say whether the card\'s promise holds there. The ways the change did not touch are the main interest.',
+  'THE NEIGHBOUR. What did the changed code do before for inputs the card does not mention? Run such inputs on base and on head, and name every difference the property does not ask for.',
+  'THE OUTSIDER. Without opening the diff first, take the three things a user would plainly try and run them against head.']
 
 const summary = { repo: REPO, waits: {}, done: [], parked: {}, returned: {}, gates: [], later: [], effort: {}, stopped: null }
 // Two flows run at once since v0.6.1 (the gate chain and the next batch), so each keeps its own count of null agents
@@ -46,6 +57,15 @@ const short = sha => String(sha || '').slice(0, 9), norm = p =>String(p || '').r
 // A commit named by a builder or a runner goes into the next command line only if it is one plain word.
 const tok = v => /^[\w.\/-]{1,64}$/.test(String(v ?? ''))
 
+// The runner relays a card's text and can cross two cards' or cut one (accession 12-24: a builder got its neighbour's goal and property), so board.py sends a digest of it; board.py's `digest` states the steps, which these are.
+const digest = c => {
+  let h = 0x811C9DC5
+  for (const ch of [c.slug, c.goal, c.property, c.done_when, (c.risk_paths || []).join('\x1e')].map(v => v ?? '').join('\x1f')) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193) >>> 0
+  return h.toString(16).padStart(8, '0')
+}
+const texted = c => ['goal', 'property', 'done_when'].every(k => typeof c[k] === 'string' && c[k].trim())
+const whole = c => texted(c) && (!c.risk_paths || Array.isArray(c.risk_paths)) && c.digest === digest(c)  // the text the board holds for this slug, and nothing else
+
 async function call(prompt, opts) {
   const out = await agent(prompt, opts)
   counted(opts.label, opts.phase, out === null)
@@ -62,31 +82,38 @@ async function run(cmd, label, phase = 'Build') {
   return o && typeof o === 'object' ? o : { runner_error: JSON.stringify(s).slice(0, 300) }
 }
 
-function move(slug, column, note, sets = {}, phase = 'Build', again = false) {
+// `logged`: a park's reason and findings for parks.jsonl. Tries: 0 the note, 1 a plain note, 2 (a park only) the plain note without `logged`, so a text the runner cannot carry never keeps a card out of needs_you.
+function move(slug, column, note, sets = {}, phase = 'Build', logged = '', tries = 0, flag = '') {
   const extra = Object.entries(sets).filter(([, v]) => v !== undefined && v !== null && v !== '')
     .map(([k, v]) => ` --set ${q(`${k}=${String(v).replace(/\\/g, '/')}`)}`).join('')
   moving.add(slug)  // until the answer is back and stamped, a queue answer that shows the card is this run's own move, not the driver's
-  return run(`${KIT}/board.py move ${slug} ${column} --note ${q(note)}${extra}`, `${column} ${slug}`, phase).then(r => {
+  return run(`${KIT}/board.py move ${slug} ${column} --note ${q(note)}${extra}${logged}${flag}`, `${column} ${slug}`, phase).then(r => {
     if (r && /^[\w:.-]+$/.test(String(r.moved))) stamp[slug] = r.moved  // the board's stamp after this run's own move of the card
-    return r && !r.runner_error && !r.error || again ? r : move(slug, column, `${note.split(':')[0]} (its full note failed in the runner)`, sets, phase, true)  // v0.6.22: once more with a plain note (11-26 pf-lib2-picker-names: the runner dropped the closing quote, the card sat in building with no agent)
+    if (r && !r.runner_error && !r.error || tries && !logged) return r
+    return move(slug, column, tries ? note : `${note.split(':')[0]} (its full note failed in the runner)`, sets, phase, tries ? '' : logged, tries + 1, flag)  // v0.6.22: once more with a plain note (11-26 pf-lib2-picker-names: the runner dropped the closing quote, the card sat in building with no agent)
   }).finally(() => moving.delete(slug))
 }
+// The loop's own return of a card never overrides a hold: board.py leaves a card in needs_you or backlog where it is, and its answer's status says so.
+const moveFree = (slug, column, note, sets, phase) => move(slug, column, note, sets, phase, '', 0, ' --unless-held')
+const onHold = r => ['needs_you', 'backlog'].includes((r || {}).status)
+const given = new Map()  // slug -> every finding the reviewer gave in the card's present launch, for its park
+const REASON_MAX = 4000  // characters of a park's reason that reach parks.jsonl (the board's note keeps 240)
 // The summary records a park or a return only once its move came back: a move that throws leaves the card unrecorded, so the gate chain's catch still moves it out of gate.
 async function park(slug, reason, phase, sets = {}) {
-  await move(slug, 'needs_you', `parked: ${reason}`, sets, phase)
+  await move(slug, 'needs_you', `parked: ${reason}`, sets, phase, ` --reason=${q(reason, REASON_MAX)}${(given.get(slug) || []).slice(-12).map(f => ` --finding=${q(f)}`).join('')}`)
   needsYou += 1, summary.parked[slug] = reason
   return null
 }
 
 async function backToReady(slug, reason, phase, sets = {}) {
-  await move(slug, 'ready', reason, sets, phase)
+  await moveFree(slug, 'ready', reason, sets, phase)
   summary.returned[slug] = reason
   return null
 }
 // v0.6.43: a line fault (main moved, merge refused, a gate error, a check with no result) names nothing to change: back to checking, not to a builder. The next run's board sync
 // gates it again when its check passed at its head, once per head (board.py _gated); a second fault at that head parks (sync); no passing check rebuilds.
 async function toCheck(slug, reason, phase = 'Gate') {
-  await move(slug, 'checking', reason, {}, phase)
+  await moveFree(slug, 'checking', reason, {}, phase)
   summary.returned[slug] = reason
   return null
 }
@@ -97,9 +124,12 @@ const stay = async (slug, reason) => void (summary.returned[slug] = reason)
 const cardText = c => `slug: ${c.slug}\ngoal (DONE line): ${c.goal}\nproperty: ${c.property}\n` +
   `done_when: ${c.done_when}\n${(c.claims || []).length ? 'claims (must hold on main, else report blocked): ' + c.claims.join(' | ') + '\n' : ''}risk_paths: ${(c.risk_paths || []).join(', ') || 'none given'}`
 // A workflow script runs in a deterministic sandbox (no Date, no randomness, no I/O), so it keeps no clock: the ledger's `minutes` (agent work) and `waited_minutes` (the rest) come from board.py move and close.py land.
+// A builder-type agent's prompt and options, the same for every such call
+const onScratch = prompt => sync.scratch ? `${prompt}\nOn this machine the scratch folder is ${sync.scratch}: use it wherever your instructions say C:/pt.` : prompt
+const asBuilder = (label, phase, effort, schema) => ({ agentType: 'builder', isolation: 'worktree', model: 'opus', effort, schema, label, phase })
 // The builder-type call itself (shared with the resolver round): [reply, threw]. A call that throws never started an agent.
 async function attempt(label, phase, prompt, effort = 'medium') {  // each builder call's effort goes into the summary
-  try { summary.effort[label] = effort; return [await call(sync.scratch ? `${prompt}\nOn this machine the scratch folder is ${sync.scratch}: use it wherever your instructions say C:/pt.` : prompt, { agentType: 'builder', isolation: 'worktree', model: 'opus', effort,schema: BUILD, label, phase }), false] }
+  try { summary.effort[label] = effort; return [await call(onScratch(prompt), asBuilder(label, phase, effort, BUILD)), false] }
   catch (e) { log(`infrastructure failure: ${label} threw: ${String(e).slice(0, 160)}`); counted(label, phase, true); return [null, true] }
 }
 // `before` is the card's launch count before this launch. A builder call that threw started no agent (K4b-2: 2026-10-16 every
@@ -108,8 +138,15 @@ async function builder(lines, slug, label, before, phase = 'Build') {  // phase 
   const [b, threw] = await attempt(label, phase, lines.join('\n'), before ? 'medium' : sync.first_effort || 'medium')  // first_effort: a first launch only
   if (threw) return backToReady(slug, 'builder did not start (infrastructure failure)', phase, { launches: before })
   if (b === null) return backToReady(slug, 'builder did not return (infrastructure failure)', phase)
-  return b.blocked ? park(slug, `builder: ${b.blocked}`, phase) : b
+  return b.blocked ? park(slug, `builder: ${whyBlocked(b)}`, phase) : b
 }
+// The files come first: the board's note is cut at 240 characters, and the driver adds them to the card's risk_paths.
+const whyBlocked = b => {
+  const need = (b.outside_needed || []).map(n => ({ ...n, file: String(n.file).replace(/\\/g, '/') }))
+  return need.length ? `needs outside its list ${need.map(n => n.file).join(', ')}; ${b.blocked}; ${need.map(n => `${n.file}: ${n.reason}`).join('; ')}` : b.blocked
+}
+// The outside edits of every builder reply of this run stay with the card: a later round's diff still holds the earlier ones.
+const keepEdits = (st, b) => { st.edits = [...new Set([...(st.edits || []), ...(b.outside_edits || []).map(e => JSON.stringify(e))])] }
 // A round on the card branch starts in a fresh worktree of main, which may have moved past the card's base (a landing or a driver
 // commit: 2026-10-22 two fix rounds were parked on `git merge --ff-only`): the worktree detaches at the card's head; main is never touched (v0.6.5: not `git reset --hard`, which settings.json and guard.py deny to agents).
 const onBranch = (slug, head) => [`The card's last commit is ${head} (card/${slug} can lag it: the loop moves the branch only on a passing check). Continue from it: first run`,  // v0.6.12 review: the commit, never the branch name
@@ -122,28 +159,40 @@ const landingSel = base => sync.lane && sync.lane.select ? ['Before you reply, r
   `Run each test that fails there alone at your base (\`git switch --detach ${base}\`, the test, then \`git switch --detach <your head>\`): one that fails there too is red on main,`,
   'not yours: list it in "red_on_main" and leave it; fix every other failure before you reply.'].join('\n') : ''
 const noteReds = (slug, b) => b && (b.red_on_main || []).length && log(`${slug}: red on main, not this card's: ${b.red_on_main.slice(0, 5).join(', ')}`)
-// close.py advance measures the card branch itself (red on base, green on head), picks the tier and, when it passes, records the card as checking; null means the card is off this run.
-async function check(st, phase = 'Build') {  // phase 'Gate' when the gate chain checks a rebased card
+// close.py advance of st.head, waited out: { c: its answer }, or { why } when it gave none to wait for (`loose`: a check that may still be running)
+async function measure(st, phase) {
   const slug = st.card.slug
   const wt = st.worktree ? ` --worktree ${q(String(st.worktree).replace(/\\/g, '/'))}` : ''
   // A big card's check outlasts the runner's 10-minute tool limit, so it runs detached (as the gate does) and is polled.
   const head = tok(st.head) ? ` --head ${st.head}` : ''  // v0.6.12 (R2): the builder's HEAD; close.py moves card/<slug> to it once it checks green
-  let c = await run(`${KIT}/close.py advance-start --slug ${slug} --base ${st.base || 'main'}${head}${wt} ` +
-    `--launches ${st.launches} --rounds ${st.rounds} --wait`, `check ${slug}`, phase)
-  const id = c && tok(c.advance) ? c.advance : undefined
-  if (c && c.ok === undefined && !c.error && !id) return park(slug, `close.py advance-start gave no id: ${JSON.stringify(c).slice(0, 160)}`)
-  let polls = 1
-  for (; id && polls < 15 && c && c.running; polls++)
-    c = await run(`${KIT}/close.py advance-wait ${id} --max 540`, `check wait ${polls + 1} ${slug}`, phase)
-  if (c && c.running) {  // stop it first: the park cleans up the worktree the check is still using
-    await run(`${KIT}/close.py advance-stop ${id}`, `stop check ${slug}`, phase)
-    return park(slug, `close.py check still running after ${polls - 1} waits; see .claude/forge/advances/${id}.log`)
+  let c
+  for (let retry = false; ; retry = true) {  // kit-check-gone-is-retried: a check still running after its last wait is run once more on the same head
+    c = await run(`${KIT}/close.py advance-start --slug ${slug} --base ${st.base || 'main'}${head}${wt} ` +
+      `--launches ${st.launches} --rounds ${st.rounds} --wait`, `${retry ? 'check again' : 'check'} ${slug}`, phase)
+    const id = c && tok(c.advance) ? c.advance : undefined
+    if (c && c.ok === undefined && !c.error && !id) return { why: `close.py advance-start gave no id: ${JSON.stringify(c).slice(0, 160)}`, loose: true }
+    let polls = 1
+    for (; id && polls < WAITS && c && c.running && !(retry && await nearKill(slug)); polls++)
+      c = await run(`${KIT}/close.py advance-wait ${id} --max 540`, `check wait ${polls + 1} ${slug}`, phase)
+    if (!c || !c.running) return { c }
+    // stop it first: the park cleans up the worktree the check is still using, and a retry checks in the same folder
+    const s = await run(`${KIT}/close.py advance-stop ${id}`, `stop check ${slug}`, phase)
+    const loose = !s || s.stopped !== true
+    if (retry || loose || await nearKill(slug)) return { why: `close.py check still running after ${polls - 1} waits; see .claude/forge/advances/${id}.log`, loose }
   }
+}
+function took(st, c) {  // the head a check measured, and the tier it gave the card
+  st.head = c.head_sha
+  st.tier = c.tier === 'high' || st.card.tier === 'high' || st.card.resume_head ? 'high' : 'low'  // a resumed card's builder died before it said done: always reviewed
+}
+// close.py advance measures the card branch itself (red on base, green on head), picks the tier and, when it passes, records the card as checking; null means the card is off this run.
+async function check(st, phase = 'Build') {  // phase 'Gate' when the gate chain checks a rebased card
+  const slug = st.card.slug, { c, why } = await measure(st, phase)
+  if (why) return park(slug, why)
   if (c === null) return (st.pinned ? backToReady : toCheck)(slug, 'check runner did not return (infrastructure failure)', phase)  // v0.6.43: in a gate's fix round the checked head is the one that gate named red: not gated again
   if (c.ok === undefined) return (st.pinned ? backToReady : toCheck)(slug, `close.py check gave no result: ${JSON.stringify(c).slice(0, 160)}`, phase)
   if (!tok(c.head_sha)) return park(slug, `close.py check named no commit: ${JSON.stringify(c.head_sha).slice(0, 80)}`)
-  st.head = c.head_sha
-  st.tier = c.tier === 'high' || st.card.tier === 'high' || st.card.resume_head ? 'high' : 'low'  // a resumed card's builder died before it said done: always reviewed
+  took(st, c)
   if (c.ok) return (st.check = c)
   if (c.reasons.length && c.reasons.every(r => /^(timed out|killed under memory)/.test(r))) return park(slug, `${/^timed/.test(c.reasons[0]) ? 'timeout: ' : ''}${c.reasons.join('; ')}`.slice(0, 600), phase)  // v0.6.25 (R4): no fix round makes a slow command fast; the drafter bounds done_when to the card's own tests. v0.6.43: nor a head the RAM guard killed twice
   // the property passes on base: the card tests no change, and a fix round cannot make it test one
@@ -154,8 +203,14 @@ async function check(st, phase = 'Build') {  // phase 'Gate' when the gate chain
 // The one fix round: on the card branch; close.py advance moves card/<slug> to the fix's head, only from the head that was checked (v0.6.12).
 // v0.6.23 (11-26 pf-play2-top: a late fix round outran the grace): no fix, pin or gate fix round starts that would not end before the run's kill; the card parks (board.py move keeps its head).
 // kit-deadline-fix-round (12-22: five pf cards parked 0-60 min past the deadline): inside the grace the round still runs while run_loop's brake does not say `a fix round needs`
-const late = async (slug, why, phase) => /a fix round needs/.test(String((await run(`${KIT}/run_loop.py --brake .`, `deadline ${slug}`, 'Plan') || {}).note)) && (await park(slug, `past the run deadline, so no fix round: ${why}`.slice(0, 600), phase), true)
-async function fix(st, problems) {
+const behind = slug => run(`${KIT}/run_loop.py --brake .`, `deadline ${slug}`, 'Plan')
+const noTime = b => /a fix round needs/.test(String((b || {}).note))
+const nearKill = async slug => noTime(await behind(slug))
+const late = async (slug, why, phase) => (await nearKill(slug)) && (await park(slug, `past the run deadline, so no fix round: ${why}`.slice(0, 600), phase), true)
+// The failing tests of a review's kept blockers, as prompt text only (never through q(), which is for command lines); cut by code point, so no character is split.
+const PROBE_MAX = 2000
+const probeText = probes => probes.map((p, i) => `--- failing test ${i + 1}${[...p].length > PROBE_MAX ? ` (cut at ${PROBE_MAX} characters)` : ''} ---\n${[...p].slice(0, PROBE_MAX).join('')}\n--- end of failing test ${i + 1} ---`).join('\n')
+async function fix(st, problems, probes = []) {
   const slug = st.card.slug
   if (st.rounds >= 1) return park(slug, `still failing after the fix round: ${problems}`)
   if (await late(slug, problems, 'Build')) return null
@@ -164,10 +219,11 @@ async function fix(st, problems) {
   const b = await builder([`Fix round for card ${slug} in the repo ${REPO}. Your folder is a fresh worktree of main.`,
     cardText(st.card), ...onBranch(slug, st.head), `The card was built on base ${st.base}.`,
     `Fix only these problems, then make done_when pass again:\n${problems}`,
+    ...(probes.length ? [`Add each failing test below, which the reviewer wrote to prove a blocker, to a test file in the card's risk_paths as a real test that fails before your repair and passes after it.\n${probeText(probes)}`] : []),
     KIT_MOVES(slug), 'Then run done_when and the test files you touched.', landingRun(st.base),
     `Reply with base_sha ${st.base} (the card's base), head_sha: your HEAD, and "worktree": the output of \`git rev-parse --show-toplevel\`.`], slug, `fix ${slug}`, st.launches - 1)
   if (b && (!tok(b.head_sha) || String(st.head).startsWith(b.head_sha))) return park(slug, tok(b.head_sha) ? `the fix round made no commit (head still ${b.head_sha.slice(0, 9)}); open: ${problems}`.slice(0, 600) : 'the fix round named no commit')  // v0.6.21 (11-26 pf-sb-use-tags)
-  if (b) noteReds(slug, b), st.head = b.head_sha  // the fix's commit: checked next, and the branch moved to it
+  if (b) noteReds(slug, b), keepEdits(st, b), st.head = b.head_sha  // the fix's commit: checked next, and the branch moved to it
   // the fix commit lives here; st.worktree stays the build's folder, which the board keeps for the cleanup at merge
   if (b && b.worktree) st.reviewDir = b.worktree
   return b && st  // close.py advance records the card as checking, with these rounds and launches
@@ -193,37 +249,132 @@ ${card.steer}` : '',
   noteReds(card.slug, b)
   const st = b && { card, base: b.base_sha, head: b.head_sha, worktree: b.worktree, rounds: 0,
     launches: (card.launches || 0) + 1 }  // a rebuild after a gate conflict counts as another launch
+  if (st) keepEdits(st, b)
   return st
 }
-// High tier: opus review that can send the card back once; its accept is recorded for close.py merge, which refuses a high-tier card without one. Low tier: no review (v0.6.10, J-6: the sonnet shadow review blocked 0 of 134); its
+// forge.toml second_pass: before the gate, a second builder reads a green low-tier card on its first launch and repairs it, once. The card stays in checking with its checked head on the board (a run killed here
+// leaves a checked card), no launch is counted, and the agent is called with agent(), not attempt(): a pass that fails counts as no failure of the run and the card goes on with the head already checked.
+async function stageSecond(st) {
+  if (!st || st.tier === 'high' || st.check.tests_only === true || st.rounds !== 0 || st.launches !== 1 || summary.stopped) return st
+  const slug = st.card.slug, label = `second ${slug}`, went = second => Object.assign(st, { second })
+  const brake = await behind(slug).catch(() => null)
+  if (summary.stopped) return st
+  if (!brake || brake.go !== true || noTime(brake)) return went(`skipped: ${(brake || {}).note || 'the brake gave no answer'}`)
+  let b = null, lost = 'did not return'
+  try {
+    summary.effort[label] = 'medium'
+    b = await agent(onScratch([`Second builder for card ${slug} in the repo ${REPO}. Your folder is a fresh worktree of main.`,
+      cardText(st.card), ...onBranch(slug, st.head), 'In this round a switch that fails is not a block: reply with an empty head_sha and stop.',
+      `The card was built on base ${st.base}. Another builder built this card, and its check is green.`,
+      `Run \`git diff ${st.base} HEAD\` and read it against the card's goal and property as if you had to stand behind it; try it the way a user and a neighbouring caller would.`,
+      'In all of this, run only the code of your worktree: never run an installed program of the project and never read or write its live data.',
+      'Repair what is wrong or missing for the goal and the property by committing on top. Keep to the card\'s risk_paths and do not widen behaviour past what the property asks. When nothing needs repair, commit nothing.',
+      'Write no verdict. Reply `blocked` only for a fault you reproduced by a run, that breaks the card\'s goal or property and whose repair needs a file outside risk_paths: name the input and the file, and list the file in "outside_needed".',
+      KIT_MOVES(slug), 'After a repair, run done_when and the test files you touched.', landingRun(st.base),
+      `Reply with base_sha ${st.base} (the card's base), head_sha: your HEAD, "worktree": the output of \`git rev-parse --show-toplevel\`, and "repairs": one item per repair, \`what\` you repaired and the \`input\` that showed the need; an empty list when nothing.`].join('\n')),
+    asBuilder(label, 'Build', 'medium', SECOND))
+  } catch (e) { lost = `did not start or return: ${String(e).slice(0, 160)}` }
+  if (b && b.blocked) return park(slug, `second builder: ${whyBlocked(b)}`, 'Build')
+  if (!b || !tok(b.head_sha)) return went(`failed: the second builder ${b ? 'named no head' : lost}`)
+  noteReds(slug, b)
+  const listed = (Array.isArray(b.repairs) ? b.repairs : []).filter(Boolean).map(r => `${oneLine(r.what, 1500)} (input: ${oneLine(r.input, 1500)})`.replace(/\\/g, '/')).join(' ; ')
+  if (String(st.head).startsWith(b.head_sha)) return went(listed ? `failed: nothing was committed; listed: ${listed}` : 'none')
+  const { c, why, loose } = await measure({ ...st, head: b.head_sha }, 'Build').catch(() => ({}))
+  if (loose) return park(slug, why)  // its check may still run and write the record: neither head can be trusted to it
+  if (c && c.ok === true && tok(c.head_sha)) {
+    took(st, c), keepEdits(st, b)
+    return Object.assign(st, { check: c, reviewDir: b.worktree || '', repaired: true, second: listed ? `repaired: ${listed}` : `none listed, but its commit ${short(c.head_sha)} was kept` })
+  }
+  went(`failed: re-check red: ${((c || {}).reasons || []).join('; ') || why || 'the check gave no result'}`)
+  // the gate reads the head from the check's record: unless the check refused the new head unmeasured (it then names the old one), the old head is checked again
+  return c && c.ok === false && c.head_sha === st.head ? st : (await check(st)) && st
+}
+// Readers before a card's first review: each entry is a reader's findings, or null for one with no usable answer in time. They only feed the reviewer: called with agent(), not call(), so a bad one counts as no failure.
+const reviewed = new Set()  // cards this run has had a review of
+const oneLine = (s, max) => [...String(s ?? '').replace(/[\s\p{C}]+/gu, ' ').replace(/close\.py check result/gi, 'the check result').trim()].slice(0, max).join('')
+// One scratch folder for each reader and the reviewer, none inside another: with no folder named they guess one the guard refuses.
+const tempDir = (slug, who) => {
+  const dir = `${sync.scratch || 'C:/pt'}/${slug}-${who}`
+  return `Your temp directory is ${dir}: make it with \`mkdir -p\`, write that path out in full in every command (the guard refuses /tmp and any path held in a variable), and delete it with \`rm -rf ${dir}\` before you reply.`
+}
+async function readFirst(st) {
+  const slug = st.card.slug, dir = String(st.reviewDir ?? st.worktree ?? '').replace(/\\/g, '/')
+  if (!(sync.readers > 0) || st.check.tests_only === true || st.rounds || st.review || st.findings || st.rebased || st.resolved || st.pinned || reviewed.has(slug)) return []
+  const b = await run(`${KIT}/run_loop.py --brake .`, `readers brake ${slug}`).catch(() => null)
+  if (!b || b.go !== true || /a fix round needs/.test(b.note) || summary.stopped) return []  // no readable go: no readers either
+  const back = QUESTIONS.slice(0, sync.readers).map(() => null)
+  const asked = back.map(async (_, i) => {
+    try {
+      const r = await agent([`You are reader ${i + 1} for card ${slug} in the repo ${REPO}.`, cardText(st.card), `base: ${st.base}\nhead: ${st.head}`,
+        dir ? `head folder (its HEAD is the head commit; read and run here): ${dir}` : 'head folder: none; export head into a new folder under your temp directory, as your instructions say for base',
+        tempDir(slug, `reader-${i + 1}`),
+        `Your one question: ${QUESTIONS[i]}`,
+        'Reply with at most five findings, each in one line form `file:line | one sentence | the evidence of its run` (the fields where, what and evidence).'].join('\n'),
+      { agentType: 'reader', model: 'haiku', effort: 'medium', schema: READ, label: `reader ${i + 1} ${slug}`, phase: 'Build' })
+      if (r.findings.every(f => ['where', 'what', 'evidence'].every(k => typeof f[k] === 'string')))
+        back[i] = r.findings.slice(0, 5).map(f => ({ where: oneLine(f.where, 200) || '-', what: oneLine(f.what, 200), evidence: oneLine(f.evidence, 200) }))
+    } catch { /* dropped: the ledger says no answer */ }
+  })
+  await Promise.race([Promise.all(asked), run(`${KIT}/board.py queue --max 0 --wait ${WAIT}`, `readers wait ${slug}`).catch(() => null)])
+  return [...back]  // a later answer changes nothing
+}
+const readerLabel = (i, j) => `reader ${i + 1}.${j + 1}`  // reader, then place in that reader's list
+const readersBlock = read => `What cheap readers found before you: these are inputs to run, not verdicts. Do your own review first. Then reproduce each with a probe and rate it by your own rating rule; a finding you do not reproduce is not a finding. When a finding of yours reproduces one or more of these, list their labels in its \`confirms\` field, for example ["reader 1.2"].
+${read.flatMap((fs, i) => (fs || []).map((f, j) => `${readerLabel(i, j)}: ${f.where} | ${f.what} | ${f.evidence}`)).join('\n')}`
+// The ledger's `readers`: readers with no answer first, so the cut at 1500 characters never hides one
+const readersLine = (read, kept) => {
+  const at = new Set(kept.map(f => norm(oneLine(f.where, 200))).filter(w => /:\d/.test(w)))
+  const named = new Set(kept.flatMap(f => Array.isArray(f.confirms) ? f.confirms : []))
+  return [...read.flatMap((fs, i) => fs ? [] : [`${i + 1} no answer`]),
+    ...read.flatMap((fs, i) => (fs || []).map((f, j) => `${i + 1} ${f.where.replace(/\\/g, '/')} ${named.has(readerLabel(i, j)) || at.has(norm(f.where)) ? 'kept' : 'open'} ${oneLine(f.what, 100)}`))].join(' ; ')
+}
+// High tier: opus review that can send the card back once; every verdict is recorded, an accept for close.py merge, which refuses a high-tier card without one. Low tier: no review (v0.6.10, J-6: the sonnet shadow review blocked 0 of 134); its
 // check and the gate are its proof. Findings under KEEP_SCORE are counted and dropped; an accept that lists a kept blocker is a fix; kept lows go to the summary's later list.
 async function stageReview(st) {
   if (!st || summary.stopped) return st && backToReady(st.card.slug, 'run stopped before the review')
   if (st.tier !== 'high') return st
   for (;;) {
+    const read = await readFirst(st)
     const rv = await call([`Review card ${st.card.slug} in the repo ${REPO}.`,
-      st.findings ? `Prior findings (a fix round answered them; check each one is fixed): ${st.findings}` : '', cardText(st.card), `base: ${st.base}\nhead: ${st.head}`,
+      `When you wrote a failing test that proves a blocker, copy its text into that finding's \`probe\` field (at most ${PROBE_MAX} characters) before you delete your own probe file.`,
+      st.findings ? `Prior findings (a fix round answered them; check each one is fixed): ${st.findings}` : '',
+      (st.probes || []).length ? `The fix round was told to add each failing test below to the suite; check that it is now in the suite as a real test:\n${probeText(st.probes)}` : '', cardText(st.card), `base: ${st.base}\nhead: ${st.head}`,
       (st.reviewDir ?? st.worktree) ? `head folder (its HEAD is the head commit; read and run tests here): ${String(st.reviewDir ?? st.worktree).replace(/\\/g, '/')}` : '',
-      `close.py check result: ${JSON.stringify(st.check)}`].join('\n'), { agentType: 'reviewer', model: 'opus', effort: 'medium', schema: REVIEW,
+      tempDir(st.card.slug, 'review'),
+      (st.check.outside_risk_paths || []).length ? `Files the diff changes outside its risk_paths; judge each one, keep or send back: ${st.check.outside_risk_paths.join(', ')}` : '',
+      (st.check.tests_weakened || []).length ? `Existing tests the diff switches off or leaves with fewer assertions; judge each entry against the card's property: ${st.check.tests_weakened.join('; ')}` : '',
+      (st.edits || []).length ? `Outside edits the builder names, each with the sentence of the property it says requires it (a claim to check in PART E): ${st.edits.join(', ')}` : '',
+      `close.py check result: ${JSON.stringify(st.check)}`, ...(read.some(fs => fs && fs.length) ? [readersBlock(read)] : [])].join('\n'), { agentType: 'reviewer', model: 'opus', effort: 'medium', schema: REVIEW,
       label: `review ${st.card.slug}`, phase: 'Build' })
     if (rv === null) return backToReady(st.card.slug, 'reviewer did not return (infrastructure failure)')
     const kept = rv.findings.filter(f => !Number.isInteger(f.score) || f.score >= KEEP_SCORE)
+    reviewed.add(st.card.slug)
+    if (read.length) st.readers = readersLine(read, kept)
     const blockers = kept.filter(f => f.severity === 'blocker'), mediums = kept.filter(f => f.severity === 'medium')
+    st.probes = blockers.map(f => String(f.probe || '')).filter(p => p.trim())  // for the fix round and the review after it; an accept leaves none
     const verdict = rv.verdict === 'accept' && blockers.length ? 'fix' : rv.verdict  // otherwise as the reviewer gave it
     summary.later.push(...kept.filter(f => f.severity === 'low').map(f => `${st.card.slug}: ${f.what}`))
     // every finding goes to the ledger row, scored or not: score, severity, file:line, one line
-    st.findings = [...(st.findings ? [st.findings] : []), ...rv.findings.map(f => `${f.score ?? '?'} ${f.severity} ${f.where || '-'}: ${f.what}`)].join(' ; ')
+    const lines = rv.findings.map(f => `${f.score ?? '?'} ${f.severity} ${f.where || '-'}: ${f.what}`)
+    st.findings = [...(st.findings ? [st.findings] : []), ...lines].join(' ; ')
+    given.set(st.card.slug, [...(given.get(st.card.slug) || []), ...lines])
     const text = fs => fs.map(f => `${f.severity}: ${f.where ? f.where + ' ' : ''}${f.what}`).join('; ')
     const found = text([...blockers, ...mediums]) || (verdict === 'fix' ? text(rv.findings) || rv.noticed : '')
     const line = `${verdict}, ${blockers.length} blocker, ${mediums.length} medium, ${rv.findings.length - kept.length} under ${KEEP_SCORE}; ${rv.noticed}`
+    const recorded = label => run(`${KIT}/close.py review --slug ${st.card.slug} --head ${st.head} --verdict ${verdict} ` +
+      `--blockers ${blockers.length} --mediums ${mediums.length} --model opus --tier ${st.tier} --round ${st.rounds}`, `${label} ${st.card.slug}`)
+    // kit-review-verdicts-recorded: a fix or park is written down too (close.py verdicts counts them); one that is lost is logged and holds nothing up
+    if (verdict !== 'accept') {
+      const rec = await recorded('record verdict').catch(e => ({ error: String(e) }))
+      if (!rec || rec.runner_error || rec.error) log(`review verdict not recorded: ${st.card.slug} ${verdict}`)
+    }
     if (verdict === 'park') return park(st.card.slug, `reviewer: ${found || rv.noticed}`)
     if (verdict === 'accept') {
-      const rec = await run(`${KIT}/close.py review --slug ${st.card.slug} --head ${st.head} --verdict accept ` +
-        `--blockers 0 --mediums ${mediums.length} --model opus`, `record review ${st.card.slug}`)
+      const rec = await recorded('record review')
       if (!rec || rec.runner_error || rec.error) return backToReady(st.card.slug, 'the review record was not written')
       return { ...st, review: line }
     }
-    if (!(await fix(st, found)) || !(await check(st))) return null
+    if (!(await fix(st, found, st.probes)) || !(await check(st))) return null
   }
 }
 // A card that conflicts in a gate is not rebuilt: after the gate, close.py rebase replays it onto main once, it is checked again
@@ -261,9 +412,10 @@ async function resolve(st) {
     'merged into, head_sha: the merge commit, and "worktree": the output of `git rev-parse --show-toplevel`.'].join('\n'))
   // an infrastructure failure is not a conflict: the card keeps its one rebuild; a launch that never started is given back
   if (!b) return backToReady(slug, `resolver did not ${threw ? 'start' : 'return'} (infrastructure failure); rebuild on new main`, 'Gate', threw ? { launches: st.launches - 1 } : {})
-  const why = b.blocked ? `resolver: ${b.blocked}` : !(tok(b.base_sha) && tok(b.head_sha)) ? 'the resolver named no base or head commit' : ''
+  const why = b.blocked ? `resolver: ${whyBlocked(b)}` : !(tok(b.base_sha) && tok(b.head_sha)) ? 'the resolver named no base or head commit' : ''
   if (why) return conflictOut(st, st.conflictGate, `; ${why}`).then(() => null)
   Object.assign(st, { base: b.base_sha, head: b.head_sha, reviewDir: b.worktree || '' })
+  keepEdits(st, b)
   if (!(await move(slug, 'checking', `main ${short(b.base_sha)} merged into card/${slug} by the resolver after a conflict in gate ${st.conflictGate}`,
     { base_sha: b.base_sha, resolved: true }, 'Gate')) || !(await check(st, 'Gate'))) return null
   return st.tier === 'high' ? stageReview(st) : st  // a merge commit is new work: a high-tier card is reviewed again
@@ -291,6 +443,7 @@ async function repin(st) {
   slug, `${pin ? 'pin' : 'gate fix'} ${slug}`, st.launches - 1, 'Gate')
   if (!b || !tok(b.head_sha)) return b ? park(slug, `the ${kind} round named no commit`, 'Gate') : null
   Object.assign(st, { head: b.head_sha, reviewDir: b.worktree || st.reviewDir })
+  keepEdits(st, b)
   return (await check(st, 'Gate')) ? st.tier === 'high' ? stageReview(st) : st : null
 }
 
@@ -329,9 +482,9 @@ async function gateOnce(cards, conflicted, pinnable, adopted) {
   let slugs = cards.map(st => st.card.slug)
   // gate.py start moves each card to gate with the run fields its ledger line needs (first try; a regate keeps them)
   const fields = cards.flatMap(st => Object.entries({ rounds: st.rounds, launches: st.launches,
-    first_pass: st.rounds === 0 && st.launches === 1, review: st.review, findings: st.findings,
+    first_pass: st.rounds === 0 && st.launches === 1 && !st.repaired, review: st.review, findings: st.findings, readers: st.readers, second_pass: st.second,
     worktree: st.worktree && String(st.worktree).replace(/\\/g, '/') })
-    .filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => ` --set ${q(`${st.card.slug}.${k}=${v}`, k === 'findings' ? 3000 : 240)}`))
+    .filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => ` --set ${q(`${st.card.slug}.${k}=${v}`, { findings: 3000, readers: 1500, second_pass: 1500 }[k] || 240)}`))
   const each = async (list, fn, why) => { for (const s of list) await fn(s, why, 'Gate') }
   let last  // the gate of the first try
   for (let tries = 0; slugs.length && tries < 2; tries++) {
@@ -347,7 +500,7 @@ async function gateOnce(cards, conflicted, pinnable, adopted) {
     let res = g, polls = 1
     last = g.gate
     // only gate.py's word ends the wait: an answer an agent lost (12-17: g20261217-044014-118d was green, its card went back) is asked for again
-    for (; polls < 15 && !ENDED.includes(res.status); polls++)
+    for (; polls < WAITS && !ENDED.includes(res.status); polls++)
       res = await run(`${KIT}/gate.py wait ${g.gate} --max 540`, `gate wait ${polls + 1}`, 'Gate')  // v0.6.18: wait only reads, so an agent that threw (11-26) is one more poll
         .catch(() => null) || { status: 'unanswered' }  // v0.6.46: an agent that returned nothing decides nothing either
     if (!['green', 'red', 'empty'].includes(res.status)) return res.status === 'running'
@@ -384,7 +537,10 @@ if (!REPO || norm(sync.toplevel) !== norm(REPO)) {
   return { ...summary, stopped: `wrong repo: this session is in ${sync.toplevel}, args.repo is ${REPO || 'missing'}` }
 }
 needsYou = sync.needs_you || 0
-const pending = [], taken = []
+const WAITS = Number.isInteger(sync.suite_waits) && sync.suite_waits > 15 ? sync.suite_waits : 15  // waits of 540 s for one check or gate: board.py plan counts them from suite_timeout_min
+const pending = [], taken = [], accepted = new Set()  // taken: every launch; accepted: this run's cards accepted (then merged or not)
+// kit-ram-hold-new-starts (decision 5, 12-22): MAX counts accepted cards and those in flight, not parks; launches stop at 2 x MAX so a run whose every card parks still ends
+const room = () => Math.min(K - flight.size, MAX - new Set([...flight.keys(), ...accepted]).size, 2 * MAX - taken.length)
 // v0.6.3 (K13): a rolling builder pool. At most K cards are between board.py start and accepted, parked or returned; the moment
 // one ends, the free slot starts the next eligible card, so no card waits for another card's build, check or review. Since v0.6.1
 // the gates are a chain, one at a time: a gate takes up to three cards accepted since the previous gate started (v0.6.15). gateWatch holds the gate
@@ -432,9 +588,10 @@ const stageCheck = async st => st && (summary.stopped ? backToReady(st.card.slug
   : (await check(st)) && st)
 const settled = s => summary.done.includes(s) || Object.hasOwn(summary.parked, s) || Object.hasOwn(summary.returned, s)
 const startCard = c => {
+  given.delete(c.slug)  // a new launch
   // one card's pipeline; its end frees the slot, and an accepted card joins the gate chain. A stage that threw drops the card to null with no park or return recorded: it goes back to ready, never left in building or checking.
-  const ended = pipeline([c], stageBuild, stageCheck, stageReview).then(async ([st]) => {
-    if (st) gateLater(st)  // still holds its risk_paths in gate: nothing that waits on it can start yet
+  const ended = pipeline([c], stageBuild, stageCheck, ...(sync.second_pass === true ? [stageSecond] : []), stageReview).then(async ([st]) => {
+    if (st) accepted.add(c.slug), gateLater(st)  // still holds its risk_paths in gate: nothing that waits on it can start yet
     else if (!settled(c.slug)) {
       try { await backToReady(c.slug, 'a stage threw; rebuild') } catch { /* the next run's board sync recovers it */ }
     }
@@ -447,7 +604,9 @@ const startCard = c => {
 const landOld = st => {
   const s = st.card.slug, g = st.card.land_gate
   const p = gates = gates.then(async () => {
-    const m = await move(s, 'gate', `landing its green gate ${g}`, { land_tried: g }, 'Gate') && await run(`${KIT}/close.py land --slug ${s} --gate ${g}`, `land ${s}`, 'Gate')
+    const at = await moveFree(s, 'gate', `landing its green gate ${g}`, { land_tried: g }, 'Gate')
+    if (onHold(at)) return void (summary.returned[s] = `on hold (${at.status}): its green gate ${g} is not landed`)
+    const m = at && await run(`${KIT}/close.py land --slug ${s} --gate ${g}`, `land ${s}`, 'Gate')
     if (m && m.merged) summary.done.push(s)
     else if (m && m.regate && !st.card.regated) gateLater(st)
     else await toCheck(s, `merge refused: ${m ? m.reason || m.runner_error : 'no reply'}`)
@@ -465,11 +624,16 @@ if (sync.brake && sync.brake.go) {
 const drain = async () => { while (rounds.size || gateWatch.size) await Promise.allSettled([...rounds, ...gateWatch]) }  // a round's card rejoins the chain: until both are empty
 const WAIT = 540  // seconds board.py queue may wait for a card to become eligible: inside the runner's 10-minute tool limit
 const threw = e => ({ error: String(e).slice(0, 160) })  // a runner that threw: halt new starts, as for a failed answer
-const ask = wait => run(`${KIT}/board.py queue --max ${Math.min(K - flight.size, MAX - taken.length)}${wait ? ` --wait ${wait}` : ''}` +
+const ask = wait => run(`${KIT}/board.py queue --max ${room()}${wait ? ` --wait ${wait}` : ''}` +
   (taken.length || refused.size ? ` --skip ${[...taken.map(s => stamp[s] && !retaken.has(s) ? `${s}@${stamp[s]}` : s), ...refused].join(' ')}` : ''), 'queue', 'Plan').catch(threw)  // cards this run took are not taken again, unless the driver moved one after this run's last move of it (once)
 const news = r => (r.queue || []).filter(c => whole(c) || flight.has(c.slug) || moving.has(c.slug) || refuse(c)).filter(c => !flight.has(c.slug) && !moving.has(c.slug) && (!taken.includes(c.slug) ||
   stamp[c.slug] && !retaken.has(c.slug) && String(c.moved || '') > stamp[c.slug]))  // a retake needs a move later than this run's last one, seen when the answer arrives
-const bad = r => !r || r.runner_error || r.error; const refused = new Set(), whole = c => ['goal', 'property', 'done_when'].every(k => typeof c[k] === 'string' && c[k].trim()), refuse = c => (refused.has(c.slug) || log(`${c.slug} refused: goal, property or done_when did not come through the queue answer; it stays ready, no builder starts`), refused.add(c.slug), summary.refused = { ...summary.refused, [c.slug]: 'goal, property or done_when missing' }, false)  // v0.6.35 (11-27 pf-sb-rules-facts: the runner dropped them from a 24,040-char answer, builders got "undefined")
+const bad = r => !r || r.runner_error || r.error; const refused = new Set(), refuse = c => {
+  const why = texted(c) ? "its text does not match the board's digest" : 'goal, property or done_when missing'
+  if (!refused.has(c.slug)) log(`${c.slug} refused: ${why} in the queue answer; it stays ready, no builder starts`)
+  refused.add(c.slug), summary.refused = { ...summary.refused, [c.slug]: why }
+  return false
+}  // v0.6.35 (11-27 pf-sb-rules-facts: the runner dropped them from a 24,040-char answer, builders got "undefined")
 let halt = null   // why no card starts any more (the brake, a failed queue or start); the cards in flight finish
 let nxt = sync
 summary.waits = nxt.waits || {}
@@ -482,7 +646,9 @@ summary.waits = nxt.waits || {}
 // land. Cards this run already took are skipped by the ask itself. The brake is asked once per refill. A failed queue or start halts
 // new starts and lets the cards in flight finish (stopping would send them back to ready with a launch spent). A loop that throws stops
 // the run and still returns its summary; the finally awaits the cards in flight and the gates, so a gate that started is landed, not left holding its cards.
-const open = () => !summary.stopped && !halt && taken.length < MAX && flight.size < K  // a card may start
+const open = () => !summary.stopped && !halt && room() > 0  // a card may start
+let held = null, napping = null  // a RAM hold (run_loop's memory hold): no start until the brake says go; the cards in flight finish, the run goes on
+const nap = () => napping = napping || run(`${KIT}/board.py queue --max 0 --wait ${WAIT}`, 'hold wait', 'Plan').catch(() => null).then(() => { napping = null })
 try {
   for (let opening = true; ; opening = false) {
     if (open()) {
@@ -503,9 +669,11 @@ try {
       }
       if (pending.length && !halt) {
         const brake = opening ? sync.brake : await run(`${KIT}/run_loop.py --brake .`, 'brake', 'Plan')
-        if (brake && brake.go === false) halt = brake.note
+        if (brake && brake.go === false && /^memory hold/.test(brake.note)) held || log(`${held = brake.note}; asked again as cards end`)
+        else if (brake && brake.go === false) halt = brake.note
         else {
-          const group = pending.splice(0, Math.min(K - flight.size, MAX - taken.length))
+          held = null
+          const group = pending.splice(0, room())
           for (const c of group.filter(c => taken.includes(c.slug))) {  // relaunched by the driver: its earlier park or return no longer stands
             retaken.add(c.slug)
             delete summary.parked[c.slug]
@@ -527,9 +695,10 @@ try {
         }
       }
     }
-    if (!flight.size) break  // nothing in flight, nothing startable: the run is over
-    if (open()) continue  // a slot is still free: the next ask waits for a card to free up (the lookout), the cards in flight run meanwhile
-    await Promise.race([...flight.values(), ...gateWatch, ...rounds])
+    const hold = held && open() && pending.length
+    if (!flight.size && !hold) break  // nothing in flight, nothing startable: the run is over
+    if (open() && !hold) continue  // a slot is still free: the next ask waits for a card to free up (the lookout), the cards in flight run meanwhile
+    await Promise.race([...flight.values(), ...gateWatch, ...rounds, ...(hold ? [nap()] : [])])  // held: a card ending or a nap, then the brake again
   }
 } catch (e) {
   summary.stopped = summary.stopped || `loop threw: ${String(e).slice(0, 160)}`

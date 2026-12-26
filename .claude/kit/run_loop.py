@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 from board import _held, honest, ledger, load, park_tired, queue, sync
-from close import MEM_HOLD, MEM_RESUME, config, git, mem_used, read_json, stale, state_dir
+from close import MEM_HOLD, MEM_RESUME, FenceDown, config, fence_env, git, mem_used, read_json, stale, state_dir, write_synced
 
 RUN_MIN = 170  # v0.6.9 (W16): the one run length, in minutes; runner.py's RUN_MIN and --max-hours default derive from it, so a longer run is this one edit
 MIN_LEFT, BUILD_S, GATES_SEEN, GRACE_MIN = (
@@ -120,7 +120,7 @@ def time_stop(repo: Path, now: datetime.datetime) -> str:
     """v0.6.9 (W16b): why no NEW card starts, "" to go. The run in progress (the last start or end row in runs.jsonl is its `start`, younger than its own timeout_min) has `left` seconds; a new
     card needs the longest of the last GATES_SEEN gates (result.json duration_s: the max, since one full-suite gate is what a kill would cut; at most half the run, since one hung gate
     must not refuse every card of every later run: no card, no new gate to push it out) plus BUILD_S, CHECK_S and one fix round (FIX_S), never less than MIN_LEFT (runner.py's floor). No gate
-    history: go. kit-deadline-fix-round: a card in flight still gets its fix round while one ends before the kill (timeout plus grace); when it would not, the note says `a fix round needs`."""
+    history: go. kit-deadline-fix-round: a card in flight still gets its fix round while it and the gate after it (the same longest gate) end before the kill (timeout plus grace); when they would not, the note says `a fix round needs`."""
     last = [r for r in ledger(repo, "runs.jsonl") if r.get("event") in ("start", "end")][-1:]  # not the last row: a `busy` row (another run_loop the lock refused) lands mid-run
     if not last or last[0]["event"] != "start" or not last[0].get("timeout_min"):
         return ""
@@ -130,12 +130,13 @@ def time_stop(repo: Path, now: datetime.datetime) -> str:
     kill = left + float(last[0].get("grace_min") or 0) * 60
     if not durs or kill < 0:  # past its grace: a start no end followed (crashed run), not this run
         return ""
-    need = max(min(max(durs), run_s / 2) + BUILD_S + CHECK_S + FIX_S, MIN_LEFT)
+    fix_need = min(max(durs), run_s / 2) + FIX_S  # kit-fix-round-time: a fix round counts only once its gate has run
+    need = max(fix_need + BUILD_S + CHECK_S, MIN_LEFT)
     if left >= need:
         return ""
     return (
         (f"past the deadline by {-left / 60:.0f} min" if left < 0 else f"time left: {left / 60:.0f} min < {need / 60:.0f} min a new card needs (longest recent gate + builder + check + a fix round)")
-        + (f"; {kill / 60:.0f} min to the kill < {FIX_S / 60:.0f} min a fix round needs" if kill < FIX_S else "")
+        + (f"; {kill / 60:.0f} min to the kill < {fix_need / 60:.0f} min a fix round needs" if kill < fix_need else "")
         + "; cards in flight finish"
     )  # card-loop.js late() starts no fix round when the note says `a fix round needs`
 
@@ -144,8 +145,12 @@ def brake(repo: Path, env, now: datetime.datetime | None = None, timed: bool = F
     now, off = now or datetime.datetime.now(UTC), env.get("FORGE_NO_BRAKE") == "1"
     if (pct := mem_used()) is not None and (
         pct >= MEM_HOLD or pct >= MEM_RESUME and [r["event"] for r in ledger(repo, "runs.jsonl") if r.get("event") in ("memory_hold", "start")][-1:] == ["memory_hold"]
-    ):  # v0.6.28: first; --no-brake does not release it
-        return log(repo, event="memory_hold", go=False, memory_pct=pct, note=f"memory hold: RAM {pct:g}% used (no new card at {MEM_HOLD:g}%, resumes under {MEM_RESUME:g}%); cards in flight finish")
+    ):  # v0.6.28: first; --no-brake does not release it. Inside a run past its clock the clock answers: card-loop waits out a hold, not a deadline
+        return (
+            {"go": False, "weekly_pct": None, "note": why}
+            if timed and (why := time_stop(repo, now))
+            else log(repo, event="memory_hold", go=False, memory_pct=pct, note=f"memory hold: RAM {pct:g}% used (no new card at {MEM_HOLD:g}%, resumes under {MEM_RESUME:g}%); cards in flight finish")
+        )
     if timed and (why := time_stop(repo, now)):  # asked from inside a run (the loop's per-batch ask and plan), never by main before it launches; --no-brake releases the meter, not the clock
         return {"go": False, "weekly_pct": None, "note": why}
     pct, own, why = weekly(meter_path(env), now), state_dir(repo) / "meter.jsonl", ""
@@ -294,13 +299,13 @@ CEILING = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"  # headless idle wait for backg
 def launch(repo: Path, max_cards: int, timeout_min: float, env) -> dict:
     began = datetime.datetime.now()
     try:
-        wait = {**env, CEILING: str(int(timeout_min * 60_000))}  # claude -p stops waiting on a background task after 10 min
+        wait = {**fence_env(repo, env), CEILING: str(int(timeout_min * 60_000))}  # claude -p stops waiting on a background task after 10 min
         low = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)  # G2-C2: the session and every builder under it yield the CPU to the gate
         r = subprocess.run(claude_cmd(max_cards, repo), cwd=repo, env=wait, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout_min * 60, creationflags=low)
         code, out = r.returncode, r.stdout + r.stderr
     except subprocess.TimeoutExpired as exc:  # Windows: run() kills claude and reads what it printed so far
         code, out = ("timeout", "".join(b.decode("utf-8", "replace") if isinstance(b, bytes) else str(b or "") for b in (exc.stdout, exc.stderr)))
-    except OSError as exc:
+    except (OSError, FenceDown) as exc:  # a fence that cannot go up starts no session
         code, out = "no claude", str(exc)
     (state_dir(repo) / "runs").mkdir(parents=True, exist_ok=True)
     (state_dir(repo) / "runs" / began.strftime("%Y%m%d-%H%M%S.log")).write_text(out, encoding="utf-8")
@@ -345,16 +350,16 @@ def attribute(repo: Path, first: int, run: dict) -> None:
         r.update(run=run.get("session"), run_tokens_share=round(run["tokens"] / len(new)), run_cost_share=round((run.get("cost_usd") or 0) / len(new), 4))
     path = state_dir(repo) / "ledger.jsonl"
     tmp = path.with_name("ledger.jsonl.tmp")
-    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    write_synced(tmp, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
     tmp.replace(path)
 
 
 def marker(repo: Path, text: str) -> None:
     """kit-idle-alert-stays (runner.py's): the runner's text in ALERT.txt is every line but idle_alert's 'line idle:' lines; replace it with text, keep those, and remove the file only when nothing is left."""
     path = state_dir(repo) / "ALERT.txt"
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if path.exists() else []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if path.exists() else []  # a write cut inside a character must not end the tick
     new = "".join(x if x.endswith("\n") else x + "\n" for x in lines if IDLE_LINE.match(x)) + text
-    if new != "".join(lines):
+    if new != "".join(lines) or not new:  # an empty file goes too
         path.write_text(new, encoding="utf-8") if new else path.unlink(missing_ok=True)
 
 
@@ -373,18 +378,24 @@ def idle_alert(repo: Path, now: datetime.datetime | None = None) -> str:
         key, why = since, f"{ready} ready card(s) and no card started since {since}"
     else:
         key, why = "", ""
-    path, prev, flat = state_dir(repo) / "ALERT.txt", read_json(state_dir(repo) / "idle_alert.json", {}), " ".join(why.split())
+    path, mark, flat = state_dir(repo) / "ALERT.txt", state_dir(repo) / "idle_alert.json", " ".join(why.split())
+    prev = x if isinstance(x := read_json(mark, {}), dict) else {}
+    same = prev.get("key") == key
     mine = lambda x, w: IDLE_LINE.match(x) and x.rstrip("\n").endswith(f" line idle: {w}")  # noqa: E731
+    ours = lambda x: mine(x, flat) or same and mine(x, " ".join(str(prev.get("why")).split()))  # noqa: E731  # the same cause's older wording (a ready count) too
+    if not why:
+        with contextlib.suppress(OSError):  # kit-idle-alert-cleared: the state goes with its cause, whatever ALERT.txt does
+            mark.unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # kit-idle-alert-stays: the line stays while its cause does (the runner keeps it), goes with the cause, comes back if the file lost it; a locked file costs the answer nothing
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True) if path.exists() else []
-        if why and any(mine(x, flat) for x in lines):
-            return why
-        keep = [x for x in lines if not (prev.get("key") == key and mine(x, " ".join(str(prev.get("why")).split())) if why else IDLE_LINE.match(x))]  # the same cause's older wording (a ready count) is replaced
-        keep = [x if x.endswith("\n") else x + "\n" for x in keep] + ([f"{now.isoformat(timespec='seconds')} line idle: {flat}\n"] if why else [])
-        if keep != lines:
-            path.write_text("".join(keep), encoding="utf-8") if keep else path.unlink(missing_ok=True)
-        if why:
-            (state_dir(repo) / "idle_alert.json").write_text(json.dumps({"key": key, "why": why}), encoding="utf-8")
+        if not (why and any(mine(x, flat) for x in lines)):
+            keep = [x if x.endswith("\n") else x + "\n" for x in lines if not (ours(x) if why else IDLE_LINE.match(x))] + ([f"{now.isoformat(timespec='seconds')} line idle: {flat}\n"] if why else [])
+            if keep != lines or not keep:
+                path.write_text("".join(keep), encoding="utf-8") if keep else path.unlink(missing_ok=True)
+        # raised: when this key's alert was first raised; a file without it (an older kit's, a damaged one) takes the standing line's time
+        raised = same and prev.get("raised") or next((x[:19] for x in lines if ours(x) and re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d ", x)), now.isoformat(timespec="seconds"))
+        if why and prev != (state := {"key": key, "why": why, "raised": raised}):
+            mark.write_text(json.dumps(state), encoding="utf-8")
     return why
 
 

@@ -3,27 +3,32 @@
 py -3.12 kit/gate.py start --slugs S [S ...] [--wait]   prints {"gate": id}; the suite runs detached; py -3.12 kit/gate.py wait GATE [--max 540]      prints the result when done (exit 0), status "lost" when its process died without one, or exit 3 if still running; GATE may be a card in gate (its gate, when the id was lost)
 batch.json (start() writes it): {"cards": [{"slug": ..., plus ledger fields such as done, tier, worktree}]}; each card merges the head sha its last passing close.py check recorded.
 With select_cmd set (v0.6.0) result.json also holds scope ("selected" or "full"), selected (the test files) and scope_why (why full); unset, the gate is as v0.5.9.
-result.json: gate, status (green, red, empty or error), base_sha, tested_sha, included, conflicts, unchecked, failed_ids, flaky, quarantined, culprits, duration_s. close.py merge reads it; only green merges.
+result.json: gate, status (green, red, empty or error), base_sha, tested_sha, included, conflicts, unchecked, failed_ids, flaky, quarantined, culprits, duration_s. close.py merge reads it; only green merges. Also named_skipped (only when a suite was skipped): [{cmd, ended}], each named suite left out because the card's check, which ended then, passed the same command on the same files (seam_passed).
+test_seconds (test file: seconds, slowest first, at most SECONDS_TOP) and test_seconds_rest (the other files' sum) are the first whole run's, from its junit-001.xml; each later pytest run has the next number. Absent when that file is missing or cut short, or a test's file is not known for sure.
 v0.6.12: a red names its ids (named suites' too), else `reason` holds the log's last 40 lines; a named suite's failing id is rerun once alone (passes: flaky); quarantined ids go to forge/main_reds.json. v0.6.36 (K1): a first run whose every failing id is already listed in main_reds.json runs those ids on the base before anything else; when all fail there too the whole second run is skipped (they are quarantined as before), else the gate goes on as before. v0.6.37: before a second whole run the ids that failed run once more on the tested commit, together and without the rest of the selection ("alone"); when exactly those ids fail there too the second whole run is skipped (what only a second whole run would show is then not seen), and when one passes alone (or the run names other ids, or none) the whole selection runs again as before."""
 
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
+from xml.etree import ElementTree
 
 from board import board_reds, in_gate, load, move
-from close import MEM_HALVE, alive, alone_cmd, born, cleanup, config, failed_ids, git, main_reds, matches, mem_used, merge_card, read_json, record, run, scratch, stale, state_dir, type_count
+from close import MEM_HALVE, alive, alone_cmd, born, cleanup, config, failed_ids, git, main_reds, matches, mem_used, merge_card, plain_folder, read_json, record, run, scratch, stale, state_dir, type_count, write_synced
 from guard import repo_roots
 
 MAX_CARDS = 3
 ALONE_MAX, RECHECK_S = 20, 3600  # v0.6.12: failing ids rerun alone before a red (R4); at most hourly, the listed main reds rerun on the base (R3)
+SECONDS_TOP, XML_GATES, ROOTDIR_S = 40, 40, 120  # test files named in test_seconds; the newest gates that keep their junit-*.xml (a whole run is 3 to 5 MB); the longest wait for pytest to name its rootdir and paths
 halve = lambda cmd: re.sub(r"(\s(?:-n|--numprocesses)[=\s]*)(\d+)", lambda m: f"{m[1]}{max(int(m[2]) // 2, 1)}", cmd) if (mem_used() or 0) >= MEM_HALVE else cmd  # noqa: E731  # v0.6.28: half the xdist workers on a full box; v0.6.33: named suites too
 
 
@@ -78,14 +83,60 @@ def suite(cmd: str, wt: Path, folder: Path, ids=(), timeout=None, tmp: Path | No
     tmp = (t := tmp or folder / "tmp").with_name(f"{t.name}{len([*t.parent.glob(t.name + '*')]) or ''}")  # v0.6.27 (11-26 pf-rules-backing): each run its own basetemp (a rerun's rm_rf of the old one hit a read-only .git pack: exit 3)
     tmp.parent.mkdir(parents=True, exist_ok=True)
     cmd = halve(cmd)
-    code, out = run(cmd, wt, ["-rfE", f"--basetemp={tmp}", *wanted], timeout)
+    junit = []
+    if any(Path(t).stem == "pytest" or re.fullmatch(r"-\w*mpytest", t) for t in shlex.split(cmd)) and not re.search("junit-?xml", cmd):  # not pytest, or its own JUnit file: nothing is added
+        (xml := folder / f"junit-{len([*folder.glob('junit-*.xml')]) + 1:03}.xml").touch()  # a run that dies without writing it still keeps its number
+        junit = [f"--junitxml={xml}", "--junitprefix="]  # a prefix full_cmd or addopts sets would make a file's name another's
+    code, out = run(cmd, wt, ["-rfE", f"--basetemp={tmp}", *junit, *wanted], timeout)
+    out = re.sub(r"(?m)^-+ generated xml file: .*\n?", "", out) if junit else out  # pytest without -q names it: the log reads as before
     with open(folder / "suite.log", "a", encoding="utf-8") as log:
         log.write(out)
     return code, sorted(failed_ids(out))
 
 
-def named_suites(wt: Path, base: str, res: dict, cfg: dict, folder: Path | None = None, tmp: Path | None = None) -> list[str]:
-    """The [suites] commands whose glob the batch's diff touches. One red on head and green on base fails the gate: the cards whose own diff touches the glob are tried alone, and the ones that break it are culprits. One red on base too is pre-existing (res["named_pre_existing"]) and fails nothing. Returns the failing commands. v0.6.12 (R4): output to suite.log; ids passing alone are flaky, red on base too quarantined, the rest named_failed."""
+def file_seconds(xml: Path, wt: Path, cmd: str, picked=()) -> dict:
+    """test_seconds and test_seconds_rest from the JUnit file cmd left when it ran picked in wt, or {} when that file is missing, cut short or holds no test, or when one of its tests cannot be laid on one tracked file for sure.
+    The XML names a file by its path from pytest's rootdir, but one outside rootdir by its path from the folder pytest was given, which can be another file's name. So the same command is asked once more, collecting nothing: its header names the rootdir, its --debug trace the paths it collects, and one outside rootdir or the repo leaves the seconds out."""
+    trace = xml.with_suffix(".trace")
+    try:
+        cases = [c for c in ElementTree.parse(xml).iter("testcase") if c.get("classname")]  # none: a file that could not be collected, or skipped itself, so no test of it ran
+        ask = [*picked, "--collect-only", "--ignore-glob=*", "--verbosity=0", f"--debug={trace}", *["no-such-file"] * bool(picked)]  # a picked file is collected in spite of the glob; a missing one ends the run before that
+        (root,) = {Path(r).resolve() for r in re.findall(r"(?m)^rootdir: (.+?)(?:, \w+:.*)?$", run(cmd, wt, ask, ROOTDIR_S)[1])}
+        (given,) = re.findall(r"(?m)^ *perform_collect <Session .*> (\[.*\]) \[collection\]$", trace.read_text(encoding="utf-8"))
+        wt, named, secs, ran = wt.resolve(), {}, {}, set()
+        paths = [(wt / a.split("::")[0]).resolve() for a in ast.literal_eval(given)[: -1 if picked else None]]
+        if not all(p.exists() and p.is_relative_to(root) and p.is_relative_to(wt) for p in paths):
+            return {}
+        tracked = set(git(wt, "ls-files", "-z").split("\0"))
+        for f in filter(None, {*tracked, *git(wt, "ls-files", "-z", "--others").split("\0")}):  # untracked ones too: one may be the file that ran
+            named.setdefault(re.sub(r"\.py$", "", os.path.relpath(wt / f, root)).replace(os.sep, "."), []).append(f)
+        for case in cases:
+            parts = case.get("classname").split(".")  # the file's path, then its classes: every file a prefix names may be the one
+            (file,) = {f for n in range(1, len(parts) + 1) for f in named.get(".".join(parts[:n]), []) if (wt / f).is_file()}
+            if file not in tracked:
+                return {}
+            secs[file] = secs.get(file, 0) + float(case.get("time") or 0)
+            if (skip := case.find("skipped")) is None or skip.get("type") == "pytest.xfail" and not skip.get("message", "").startswith("[NOTRUN]"):  # an xfail ran, unless it says run=False
+                ran.add(file)
+        ranked = sorted(((f, s) for f, s in secs.items() if f in ran), key=lambda x: (-x[1], x[0]))
+        return {"test_seconds": {f: round(s, 3) for f, s in ranked[:SECONDS_TOP]}, "test_seconds_rest": round(sum(s for _, s in ranked[SECONDS_TOP:]), 3)} if ranked else {}
+    except Exception:  # a measure, never a gate that errors
+        return {}
+    finally:
+        with contextlib.suppress(OSError):
+            trace.unlink(missing_ok=True)
+
+
+def seam_passed(repo: Path, wt: Path, base: str, res: dict, cfg: dict) -> dict:
+    """{seam_cmd: when the check ended}, if the check of the gate's only card passed that very command (the text its record names, and still seam_cmd now) at the first try on the very files under test, from the same base; {} when any of it is missing or different, and the suite then runs."""
+    card, rec = res["included"][0], record(repo, "checks", res["included"][0]["slug"], True)
+    same = [rec.get(k) for k in ("slug", "head_sha", "base_sha", "seam_cmd")] == [card["slug"], card["head_sha"], base, cfg["seam_cmd"]] and git(wt, "rev-parse", f"{res['tested_sha']}^{{tree}}") == git(wt, "rev-parse", f"{card['head_sha']}^{{tree}}")
+    green = rec.get("ok") is True and rec.get("seam_red_on_main") == [] and isinstance(s := rec.get("steps"), dict) and "seam_head" in s and isinstance(r := rec.get("reruns"), dict) and "seam_head" not in r and isinstance(rec.get("ended"), str)
+    return {cfg["seam_cmd"]: rec["ended"]} if same and green and len(res["included"]) == 1 and not res["conflicts"] and not res["unchecked"] else {}
+
+
+def named_suites(wt: Path, base: str, res: dict, cfg: dict, folder: Path | None = None, tmp: Path | None = None, seam=()) -> list[str]:
+    """The [suites] commands whose glob the batch's diff touches. One red on head and green on base fails the gate: the cards whose own diff touches the glob are tried alone, and the ones that break it are culprits. One red on base too is pre-existing (res["named_pre_existing"]) and fails nothing. Returns the failing commands. v0.6.12 (R4): output to suite.log; ids passing alone are flaky, red on base too quarantined, the rest named_failed. A suite that is the command in seam (seam_passed) word for word is not run: res["named_skipped"]."""
     limit, tested, bad, folder = cfg["suite_timeout_min"] * 60, res["tested_sha"], [], folder or wt
 
     def touching(glob: str, rev: str) -> bool:
@@ -98,10 +149,13 @@ def named_suites(wt: Path, base: str, res: dict, cfg: dict, folder: Path | None 
             log.write(f"\n=== named suite on {rev[:9]} (exit {code}): {cmd}\n{out}")
         return code, failed_ids(out), "\n".join(out.splitlines()[-40:])
 
-    for glob, cmd in cfg["suites"].items():
-        cmd = cmd.replace("{base}", base).replace("{head}", tested)  # v0.6.4: a suite may pick its tests from the batch's diff (seam_tests.py)
+    for glob, text in cfg["suites"].items():
+        cmd = text.replace("{base}", base).replace("{head}", tested)  # v0.6.4: a suite may pick its tests from the batch's diff (seam_tests.py)
         git(wt, "checkout", "-q", "--detach", "-f", tested)  # every pass starts at the tested commit
         if not touching(glob, f"{base}..HEAD"):
+            continue
+        if text in seam:
+            res.setdefault("named_skipped", []).append({"cmd": cmd, "ended": seam[text]})
             continue
         code, ids, last = go(cmd, tested)
         again = go(cmd, tested)[1] if code and ids else ids  # the whole suite once more, as full() does: a leak fails again, so it is never flaky
@@ -190,6 +244,7 @@ def run_gate(repo: Path, gate: str) -> dict:
             if cfg["select_cmd"]:
                 res.update(scope="selected" if files else "full", selected=files, scope_why=why)
             code, failed = full(files)
+            res.update(file_seconds(folder / "junit-001.xml", wt, cfg["full_cmd"], files))
             code = 0 if files and code == 5 and not failed else code  # every selected test was deselected by the lane's markers
             on_base = lambda ids: (git(wt, "checkout", "-q", "--detach", "-f", base), set(full(ids)[1]), git(wt, "checkout", "-q", "--detach", "-f", res["tested_sha"]))[1]  # noqa: E731
             ran, pre = (set(failed), on_base(failed)) if code and failed and set(failed) <= set(main_reds(repo)) else (set(), set())  # v0.6.36 (K1): failures all listed red on main run on the base first; all red there = no second whole run
@@ -199,7 +254,7 @@ def run_gate(repo: Path, gate: str) -> dict:
             if code and not failed:  # v0.6.12 (R4): never an empty red: the log's tail is the reason
                 res.update(status="red", failed_ids=[f"suite exit {code}, no failed id parsed; reason: the log's last 40 lines"], reason="\n".join((folder / "suite.log").read_text(encoding="utf-8", errors="replace").splitlines()[-40:]))
                 return res
-            named_bad = named_suites(wt, base, res, cfg, folder, tmp)
+            named_bad = named_suites(wt, base, res, cfg, folder, tmp, seam_passed(repo, wt, base, res, cfg))
             if failed:  # failing on main as well: pre-existing, quarantined
                 pre = pre if set(failed) == ran else on_base(failed)  # K1: the base answer is kept only for exactly the ids that ran there together
                 res["quarantined"], failed = (sorted({*res["quarantined"], *(set(failed) & pre)}), sorted(set(failed) - pre))
@@ -227,8 +282,13 @@ def run_gate(repo: Path, gate: str) -> dict:
         with contextlib.suppress(OSError, ValueError):  # release before the result lands: wait() returns on it
             if json.loads((lock := state_dir(repo) / "gates" / "LOCK").read_text(encoding="utf-8")).get("gate") == gate:
                 lock.unlink()
+        with contextlib.suppress(OSError):
+            for old in sorted(folder.parent.glob("g*"), reverse=True)[XML_GATES:]:
+                for xml in old.glob("junit-*.xml"):
+                    with contextlib.suppress(OSError):  # held open: the next gate removes it
+                        xml.unlink()
         tmp = folder / "result.json.tmp"
-        tmp.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+        write_synced(tmp, json.dumps(res, ensure_ascii=False, indent=1))
         tmp.replace(folder / "result.json")
 
 
@@ -280,7 +340,7 @@ def wait(repo: Path, gate: str, max_s: float) -> dict | None:
 
 def brief(out: dict, ids: int = 20) -> dict:
     """What start --wait and wait print: every key card-loop.js reads, small enough for the runner agent to return word for word (v0.6.18; 11-26: an 11 KB green pf result, card text and ~170 selected files, failed its structured output and threw the gate stage). Lists are cut, keys kept; the whole result stays in gates/<id>/result.json, which land and the ledger read."""
-    res = {k: v for k, v in out.items() if k != "selected"} | ({"selected_n": len(out["selected"])} if isinstance(out.get("selected"), list) else {})
+    res = {k: v for k, v in out.items() if k not in ("selected", "test_seconds", "test_seconds_rest")} | ({"selected_n": len(out["selected"])} if isinstance(out.get("selected"), list) else {})
     if isinstance(out.get("included"), list):
         res["included"] = [{"slug": c.get("slug")} for c in out["included"] if isinstance(c, dict)]
     for k in [k for k in ("failed_ids", "flaky", "quarantined") if isinstance(out.get(k), list) and len(out[k]) > ids]:
@@ -292,7 +352,7 @@ def brief(out: dict, ids: int = 20) -> dict:
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="gate.py")
-    p.add_argument("--repo", default=".")
+    p.add_argument("--repo")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("start").add_argument("--slugs", nargs="+", required=True)
     sub.choices["start"].add_argument("--set", action="append", default=[], metavar="SLUG.KEY=VALUE")
@@ -302,7 +362,7 @@ def main(argv=None) -> int:
     sub.choices["wait"].add_argument("--max", type=float, default=540)
     sub.add_parser("run").add_argument("gate")
     a = p.parse_args(argv)
-    repo = repo_roots(Path(a.repo).resolve(), os.environ)[0]
+    repo = plain_folder(a.repo) or repo_roots(Path(a.repo or ".").resolve(), os.environ)[0]
     if a.cmd == "start":
         was, busy = {c["slug"]: c["status"] for c in load(repo)}, running(repo)  # v0.6.46: another gate runs, so this start is refused: a checked card keeps its fields and stays in checking, its head not used up
         for slug in dict.fromkeys(s.split(".", 1)[0] for s in a.set):  # the cards enter the gate with their run fields

@@ -25,7 +25,9 @@ def scratch_root(env=os.environ) -> str:
         raise ValueError(f"the scratch root must be a full path of letters, digits, '.', '_' and '-', got {root!r}")
     if root.lower().startswith("c:/pt") and root.lower() != "c:/pt":  # C:/pt/x: local() finds C:/pt again in what it wrote; C:/ptx: a card's own C:/ptx would be saved back as C:/pt
         raise ValueError(f"the scratch root may not begin like C:/pt, got {root!r}")
-    if any((n := os.path.normcase(r)) == (q := os.path.normcase(str(h))) or q.startswith(n + os.sep) for r in (root, str(Path(root).resolve())) for h in (Path.home(), CLAUDE_HOME, Path.home().resolve())):  # resolved too: a link to home or above; a drive's top folder never matches the pattern above
+    if any(
+        (n := os.path.normcase(r)) == (q := os.path.normcase(str(h))) or q.startswith(n + os.sep) for r in (root, str(Path(root).resolve())) for h in (Path.home(), CLAUDE_HOME, Path.home().resolve())
+    ):  # resolved too: a link to home or above; a drive's top folder never matches the pattern above
         raise ValueError(f"the scratch root may not hold the home folder or {CLAUDE_HOME}, got {root!r}")
     return "C:/pt" if root.lower() == "c:/pt" else root  # c:\pt is C:/pt: not one byte changes
 
@@ -88,17 +90,22 @@ def _no_heredocs(command: str) -> str:
     return "\n".join(out + body)
 
 
-def _runs_body(before: str, after: str) -> bool:
-    """True unless the command reading the heredoc (the one holding `<<`, and any piped on from it) is a plain file writer: any other reader (a shell, an interpreter, source, xargs ...) may run the body as a script."""
+def _readers(before: str, after: str) -> list[str]:
+    """The programs reading a heredoc: the one holding `<<`, and any piped on from it ("" when there is none)."""
     pieces = re.split(r"[;&|(]+", before)[-1:] + re.split(r"[;&|(]+", after)[1:] if re.match(r"\s*\|", after) else re.split(r"[;&|(]+", before)[-1:]
+    names = []
     for piece in pieces:
         try:
             words = _unwrap(shlex.split(piece, posix=True))
         except ValueError:
             words = _unwrap(piece.split())
-        if not words or _name(words[0]) not in DATA_READERS:
-            return True
-    return False
+        names.append(_name(words[0]) if words else "")
+    return names
+
+
+def _runs_body(before: str, after: str) -> bool:
+    """True unless every reader of the heredoc is a plain file writer: any other one (a shell, an interpreter, source, xargs ...) may run the body as a script."""
+    return any(name not in DATA_READERS for name in _readers(before, after))
 
 
 def _split(command: str) -> list[str]:
@@ -270,10 +277,14 @@ def check_stay_in_repo(payload, env) -> str | None:
         for target, read in _shell_targets(words, here):
             roots = roots if roots is not None else repo_roots(cwd, env)
             if isinstance(target, str):
-                return f"'{' '.join(words)}' writes to {target}, a path with a variable the guard cannot resolve"
+                return f"'{' '.join(words)}' writes to {target}, a path with a variable the guard cannot resolve{_use_scratch()}"
             if not inside(target, roots + list(READ_ALSO) * read, _scratch()):
-                return f"'{' '.join(words)}' reaches {target}, outside this repo and its worktrees"
+                return f"'{' '.join(words)}' reaches {target}, outside this repo and its worktrees{_use_scratch()}"
     return None
+
+
+def _use_scratch() -> str:
+    return f"; scratch files go in a folder below {scratch_root()}, with the path written out"
 
 
 def _task_output(target: Path) -> bool:
@@ -476,7 +487,11 @@ def _pytest_runs(command: str) -> list[list[str]]:  # the simple commands that r
 
 
 def check_narrow_pytest(payload, env) -> str | None:  # v0.6.30 (11-27: a builder's pytest -n 3 over 131 files held 6 GB at 90% RAM used, a hand-typed -n 6 took it to 75.6%)
-    workers = [m[1] or nxt for words in segments(command) if any("pytest" in w for w in words) and _name(words[0]) not in ("grep", "rg") for w, nxt in zip(words, [*words[1:], ""], strict=True) if (m := re.fullmatch(r"(?:-n|--numprocesses)=?(\S*)", w))] if (command := _command(payload)) else []
+    workers = (
+        [m[1] or nxt for words in segments(command) if any("pytest" in w for w in words) and _name(words[0]) not in ("grep", "rg") for w, nxt in zip(words, [*words[1:], ""], strict=True) if (m := re.fullmatch(r"(?:-n|--numprocesses)=?(\S*)", w))]
+        if (command := _command(payload))
+        else []
+    )
     if any(not w.isdigit() or int(w) > 1 for w in workers):
         return "at most 1 pytest worker (-n 1) in your own runs: the box runs many builders at once and RAM must stay under 75%; the gate runs the full suite"
     for words in _pytest_runs(command) if command and payload.get("agent_type") == "builder" else []:  # v0.6.38: since 12-01, 916 builder runs named six or more test files or none (3,574 minutes)
@@ -486,11 +501,106 @@ def check_narrow_pytest(payload, env) -> str | None:  # v0.6.30 (11-27: a builde
         cap, building = int(m) if (m := str(config(root := repo_roots(Path(payload.get("cwd") or os.getcwd()), env)[0])["pytest_max_files"])).isdigit() else 5, [c for c in load(root) if c.get("status") == "building"]
         if not (0 < n <= cap or {"--collect-only", "--co", "--version", "--help"} & set(words) or any({w for w in words if w[:1] != "-"} == {w for w in d if w[:1] != "-"} for c in building for d in _pytest_runs(c.get("done_when") or ""))):
             wrapper, cards = "; run them through `py -3.12 scripts/bt.py <test files>`" * (root / "scripts" / "bt.py").exists(), "".join(f"; a building card's done_when, allowed word for word: {c['slug']}: {c.get('done_when')}" for c in building[:4])
-            return f"this pytest command names {n} test files; a builder's names 1 to {cap} (forge.toml pytest_max_files){wrapper}{cards}"
+            unread = "; a list from xargs or a variable counts as none: write the names out" * (n == 0)
+            return f"this pytest command names {n} test files; a builder's names 1 to {cap} (forge.toml pytest_max_files){unread}{wrapper}{cards}"
     return None
 
 
-CHECKS = {"no-api-key": check_no_api_key, "no-bare": check_no_bare, "stay-in-repo": check_stay_in_repo, "no-commit-on-main": check_no_commit_on_main, "trust-boundary": check_trust_boundary, "narrow-pytest": check_narrow_pytest}
+HEREDOC = re.compile(r"^(?P<before>.*)(?<!<)<<(?!<)-?[ \t]*(?P<q>['\"]?)(?P<end>\w+)(?P=q)(?P<after>.*)\n(?P<body>(?:.*\n)*?)[ \t]*(?P=end)[ \t]*$", re.MULTILINE)
+SUBST = re.compile(r"(?<!\\)(?:\$\(([^()]*)\)|`([^`]*)`)")  # $(...) and `...`: run even inside double quotes or an unquoted heredoc
+LEXEME = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|[\\`]\r?\n|\\.|`|(?<![^\s;&|()])#[^\n]*|#""", re.DOTALL)
+LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "sudo"}  # shell words a command may follow
+START_VALUED, START_SWITCH = {"d", "affinity", "node"}, re.compile(r"-(f\w*|wait|nonewwindow|passthru|loaduserprofile|usenewenvironment)")  # options of start and Start-Process: with a value, without one
+
+
+def _programs(command: str):
+    """Yield (words, fed) for each program a command runs, fed being the words of the programs piped into it. Unlike segments() a comment ends with its line, only a shell's heredoc body is commands (a commit message is text), and the text run by
+    `bash -c`, `cmd /c`, `powershell -Command`, `"$(...)"` is judged the same way."""
+    todo = [command]
+
+    def heredoc(m) -> str:
+        if {"source", *SHELLS} & set(_readers(m["before"], m["after"])):
+            return f"{m['before']} {m['after']}\n{m['body']}"
+        todo.extend(a or b for a, b in SUBST.findall(m["body"]) if not m["q"])
+        return f"{m['before']} {m['after']}"
+
+    def lexeme(m) -> str:
+        text = m[0]
+        if text[0] in "'\"":
+            todo.extend(a or b for a, b in SUBST.findall(text) if text[0] == '"')
+            return text.replace("\n", "\v")  # _split makes a newline a `;`: one inside quotes is kept for the text's own turn
+        if text[0] == "#":
+            return "_" if len(text) == 1 else ""
+        if text[-1] == "\n":  # a continued line
+            return " "
+        return " ; " if text == "`" else "/" + text[1] if text[1].isalnum() else text  # C:\x\taskkill, \pkill
+
+    for text in todo:  # grows as it is read
+        words, fed = [], []
+        for tok in [*_split(LEXEME.sub(lexeme, HEREDOC.sub(heredoc, text.replace("\v", "\n")))), ";"]:
+            if not tok or tok in REDIRECTS | OTHER_REDIRECTS or not set(tok) <= set(";&|()<>{}"):
+                words.append(tok)
+                continue
+            if tok in ("(", ")") and words and _name(words[0]) == "wmic":  # where (name='x') delete
+                continue
+            while words and words[0] in LEAD:
+                words = words[1:]
+            words = [] if words[:1] == ["command"] and words[1:2] in (["-v"], ["-V"]) else _unwrap(words)  # command -v only looks a program up
+            if words:
+                yield words, fed
+                fed = [*fed, words]
+                for j, w in enumerate(words[:-1] if _name(words[0]) in SHELLS else []):
+                    if re.fullmatch(r"//?[ck]|-[a-z]{0,3}c|-com\w*", w.lower()):
+                        todo += [t for t in (words[j + 1], shlex.join(words[j + 1 :])) if t not in todo]
+            words, fed = [], [] if set(tok) & set(";&") or "||" in tok else fed
+
+
+def _starts_edge(words: list[str]) -> bool:
+    """Is Edge the program these words run, or what `start` or Start-Process opens (the first word that is no option; for `start` also the second, as the first may be the window's title)?"""
+    name, targets, skip = _name(words[0]), [], False
+    for w in map(str.lower, words[1:] if name in ("start", "start-process", "saps") else []):
+        if skip:
+            skip = False
+        elif re.fullmatch(r"//?[a-z]+", w):
+            skip = w.lstrip("/") in START_VALUED
+        elif w.startswith("-"):
+            skip = not START_SWITCH.fullmatch(w)
+        else:
+            targets.append(w)
+    return name == "msedge" or any(_name(t.replace("\\", "/")) == "msedge" or t.startswith("microsoft-edge:") for t in targets[: 1 + (name == "start")])
+
+
+def _kills_by_name(words: list[str], fed: list[list[str]]) -> bool:
+    name, line = _name(words[0]), " ".join(words[1:]).lower()
+    if name == "taskkill":
+        return bool(re.search(r"(?<!\S)[/-]+(\w+/)*(im\b|fi\b(?!\W*pid\s+eq\b))", line))
+    if name == "wmic":
+        return bool(re.search(r"\b(win32_)?process\b.*\b(delete|terminate)\b", line)) and not (re.search(r"\bprocessid\s*=", line) and not re.search(r"\b(name|commandline|caption|description|executablepath)\b", line))
+    if name in ("stop-process", "spps", "kill"):  # PowerShell takes any prefix of -Name; bash's kill -n is a signal
+        flags = [w.split(":")[0] for w in line.split() if w[0] == "-" and (name != "kill" or len(w) > 4)]
+        listed = any(_name(f[0]) in ("get-process", "gps", "ps", "pgrep") and not any(re.fullmatch(r"-(id?|p|-?p?pid)([:=].*)?", w.lower()) for w in f[1:]) for f in fed)
+        return listed or any(len(f) > 1 and ("-name".startswith(f) or "-processname".startswith(f)) for f in flags)
+    return name in ("pkill", "killall")
+
+
+def check_no_kill_by_name(payload, env) -> str | None:
+    for words, fed in _programs(_command(payload) or ""):
+        if _starts_edge(words):
+            return f"'{' '.join(words)}' starts Microsoft Edge, the browser the person at this machine may be using; use the test browser the repo's own tests start"
+        if _kills_by_name(words, fed):
+            return f"'{' '.join(words)}' stops processes by name or pattern, other sessions' too; stop only what you started, by its number (kill <pid>, taskkill /PID <pid>, Stop-Process -Id <pid>)"
+    return None
+
+
+CHECKS = {
+    "no-api-key": check_no_api_key,
+    "no-bare": check_no_bare,
+    "stay-in-repo": check_stay_in_repo,
+    "no-commit-on-main": check_no_commit_on_main,
+    "trust-boundary": check_trust_boundary,
+    "narrow-pytest": check_narrow_pytest,
+    "no-kill-by-name": check_no_kill_by_name,
+}
 
 
 def decide(payload, env) -> str | None:
