@@ -23,4 +23,4 @@ Submodules:
   usage                - Single-source Anthropic pricing + model_cost_usd
 """
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
