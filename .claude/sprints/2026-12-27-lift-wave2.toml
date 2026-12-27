@@ -1,0 +1,9 @@
+# Filed by the driver 3035d71c 2026-12-27 (hand-off 2026-12-26-lift-all-apps section 4; Glenn 12-27 "board wave 2", ledger of 12-27).
+goal = "Lift all apps, wave 2 (hand-off 2026-12-26-lift-all-apps)"
+opened = "2026-12-27"
+cards = [
+  "sa-docs-true",
+  "sa-starter-test-runs-in-gate",
+  "ship-sa-template-start-version",
+  "ship-sa-template-paths",
+]
