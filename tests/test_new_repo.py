@@ -27,8 +27,8 @@ new_repo = importlib.util.module_from_spec(_SPEC)
 sys.modules["new_repo"] = new_repo
 _SPEC.loader.exec_module(new_repo)
 
-_PLANNING = new_repo.HOME / "planning"
-_FORGE = new_repo.HOME / "forge-v2"
+_PLANNING = new_repo.find_sibling("planning", new_repo.REPO_ROOT, Path.home())
+_FORGE = new_repo.find_sibling("forge-v2", new_repo.REPO_ROOT, Path.home())
 
 
 def _missing_hook_cache() -> list[str]:
@@ -79,7 +79,9 @@ def test_generated_repo_passes_its_own_gates_on_first_commit(tmp_path: Path) -> 
     if absent:
         pytest.skip(f"tool(s) not available: {', '.join(absent)}")
     if not (_PLANNING / "agent-task" / "scripts").is_dir() or not (_FORGE / "kit").is_dir():
-        pytest.skip("planning / forge-v2 checkouts not found beside spec_agents")
+        pytest.skip(
+            "planning / forge-v2 checkouts not found beside spec_agents or in the home folder"
+        )
     uncached = _missing_hook_cache()
     if uncached:
         pytest.skip(f"pre-commit hook cache lacks: {', '.join(uncached)}")
