@@ -321,12 +321,17 @@ async function readFirst(st) {
 const readerLabel = (i, j) => `reader ${i + 1}.${j + 1}`  // reader, then place in that reader's list
 const readersBlock = read => `What cheap readers found before you: these are inputs to run, not verdicts. Do your own review first. Then reproduce each with a probe and rate it by your own rating rule; a finding you do not reproduce is not a finding. When a finding of yours reproduces one or more of these, list their labels in its \`confirms\` field, for example ["reader 1.2"].
 ${read.flatMap((fs, i) => (fs || []).map((f, j) => `${readerLabel(i, j)}: ${f.where} | ${f.what} | ${f.evidence}`)).join('\n')}`
-// The ledger's `readers`: readers with no answer first, so the cut at 1500 characters never hides one
+// The ledger's `readers`: the counts, then readers with no answer, so the cut at 1500 characters never hides them; named: the kept blockers a reader had found
 const readersLine = (read, kept) => {
-  const at = new Set(kept.map(f => norm(oneLine(f.where, 200))).filter(w => /:\d/.test(w)))
-  const named = new Set(kept.flatMap(f => Array.isArray(f.confirms) ? f.confirms : []))
-  return [...read.flatMap((fs, i) => fs ? [] : [`${i + 1} no answer`]),
-    ...read.flatMap((fs, i) => (fs || []).map((f, j) => `${i + 1} ${f.where.replace(/\\/g, '/')} ${named.has(readerLabel(i, j)) || at.has(norm(f.where)) ? 'kept' : 'open'} ${oneLine(f.what, 100)}`))].join(' ; ')
+  const all = read.flatMap((fs, i) => (fs || []).map((f, j) => ({ ...f, by: i + 1, label: readerLabel(i, j) })))
+  const names = (k, f) => {  // the reviewer's finding k names the reader's finding f: by its label, or by its file:line
+    const at = norm(oneLine(k.where, 200))
+    return (Array.isArray(k.confirms) && k.confirms.includes(f.label)) || (/:\d/.test(at) && at === norm(f.where))
+  }
+  const hit = all.filter(f => kept.some(k => names(k, f))), blockers = kept.filter(k => k.severity === 'blocker')
+  return [...(all.length ? [`count found=${all.length} kept=${hit.length} blockers=${blockers.length} named=${blockers.filter(k => all.some(f => names(k, f))).length}`] : []),
+    ...read.flatMap((fs, i) => fs ? [] : [`${i + 1} no answer`]),
+    ...all.map(f => `${f.by} ${f.where.replace(/\\/g, '/')} ${hit.includes(f) ? 'kept' : 'open'} ${oneLine(f.what, 100)}`)].join(' ; ')
 }
 // High tier: opus review that can send the card back once; every verdict is recorded, an accept for close.py merge, which refuses a high-tier card without one. Low tier: no review (v0.6.10, J-6: the sonnet shadow review blocked 0 of 134); its
 // check and the gate are its proof. Findings under KEEP_SCORE are counted and dropped; an accept that lists a kept blocker is a fix; kept lows go to the summary's later list.

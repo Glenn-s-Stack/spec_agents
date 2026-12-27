@@ -33,17 +33,8 @@ BUDGET, SHOWN, WHY = 24_000, 20, 300  # v0.6.11: characters of one answer a runn
 OVER = "byte budget: next queue call"
 REGATE = ("slug", "goal", "property", "done_when", "claims", "risk_paths", "tier", "launches", "rounds", "base_sha", "head_sha", "worktree", "review", "findings", "conflicts")  # what the loop gates a regate card with
 TEXT = ("slug", "goal", "property", "done_when", "claims", "risk_paths", "digest")  # what a builder reads, and `digest` of it; `show` gives it, one card at a time
-BARE = (
-    "slug",
-    "tier",
-    "launches",
-    "rounds",
-    "base_sha",
-    "head_sha",
-    "worktree",
-    "conflicts",
-    "pinned",
-)  # v0.6.46: the run fields alone, about 350 characters: what adopt and the regates past the budget send (the loop asks `show` for the text when a round needs it)
+# v0.6.46: the run fields alone, about 350 characters: what adopt and the regates past the budget send (the loop asks `show` for the text when a round needs it)
+BARE = ("slug", "tier", "launches", "rounds", "base_sha", "head_sha", "worktree", "conflicts", "pinned")
 LATER = 10  # regates sent bare in one answer; more stay in checking for the next run
 
 
@@ -589,6 +580,12 @@ def queue(repo: Path, limit: int, wait: float = 0, skip=(), poll: float = 10) ->
     return out
 
 
+def _garbled(c: dict) -> str:
+    """Why a hand-edited card cannot be built: each field that is not the text (or, for risk_paths, the list of texts) a builder reads; "" when there is none."""
+    bad, paths = [f"{k} is not a string" for k in ("goal", "property", "done_when", "notes") if not isinstance(c.get(k, ""), str)], c.get("risk_paths", [])
+    return "; ".join(bad + ["risk_paths is not a list of strings"] * (not isinstance(paths, list) or not all(isinstance(p, str) for p in paths)))
+
+
 def _queue_once(repo: Path, limit: int, skip=()) -> dict:
     cards, picked, waits, cfg = load(repo), [], {}, config(repo)
     rec = {c["slug"]: r for c in cards if c["status"] in ("checking", "gate") and c.get("head_sha") and isinstance(r := read_json(state_dir(repo) / "checks" / f"{c['slug']}.json", {}), dict) and r.get("head_sha") == c["head_sha"]}
@@ -598,6 +595,8 @@ def _queue_once(repo: Path, limit: int, skip=()) -> dict:
     held = lambda c: c["slug"] in at and (not at[c["slug"]] or (c.get("moved") or "") <= at[c["slug"]])  # noqa: E731
     late = overdue(repo, cards, cfg)
     done, ready = {s for s, c in by.items() if c["status"] == "done"}, [c for c in cards if c["status"] == "ready" and (c["slug"] in listed or listed and c.get("reds")) and not held(c)]  # v0.6.45: a red card needs an open sprint, not a line in it
+    waits.update({c["slug"]: f"board.toml: {why}" for c in ready if (why := _garbled(c))})
+    ready = [c for c in ready if c["slug"] not in waits]
     can = lambda c: _launched(c) < STRIKES and not _blocked(c, by, done) and not any(serial(p, c, cfg) for p in flying)  # noqa: E731  # an ask that would wait anyway takes no lead place
     lead = [c["slug"] for c in ready if c.get("ask") is True and can(c)][: max(0, ASKS - sum(c.get("ask") is True for c in flying))]  # v0.6.10 (G, J-4): Glenn's asks first, at most ASKS of the slots
     for c in sorted(ready, key=lambda c: -1 if c.get("reds") else 0 if c["slug"] in lead else 1 + (c.get("ask") is True)):  # v0.6.45: red cards first; an ask past the cap waits behind the rest

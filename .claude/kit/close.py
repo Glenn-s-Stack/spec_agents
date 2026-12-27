@@ -38,7 +38,7 @@ DEFAULTS = {
     "full_cmd": "py -3.12 -m pytest -q",
     "pytest_max_files": 5,  # pytest_max_files: the most test files one builder pytest call may name (guard.py narrow-pytest)
     "fence": False,  # true: a Python that close.run (check, probe, seam, selector, gate) or a builder's session starts cannot reach another machine (kit/fence/sitecustomize.py, which names its limits)
-    "fence_private": [],  # with fence: folders or files such a Python cannot open, list or connect to, e.g. ["~/notes", "$ONEDRIVE/tax"]; the run's worktree and the gate's folders stay open. One that is not absolute once ~ and $NAME are expanded stops the run
+    "fence_private": [],  # with fence: folders or files such a Python cannot open, list or connect to, e.g. ["~/notes", "$ONEDRIVE/tax"]; the run's worktree and the gate's folders stay open. One that is not absolute once ~ and $NAME are expanded, or that holds any other $, stops the run (a share such as //host/C$/x: put it in a $NAME)
     "import_cmd": "",  # e.g. py -3.12 -c "import pkg; print(pkg.__file__)"
     "test_globs": ["tests/*", "*test_*.py", "*_test.py"],
     "high_risk": [".claude/*", "CLAUDE.md", "AGENTS.md", "pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg", "conftest.py", "*/conftest.py", ".pre-commit-config.yaml", ".gitattributes", "scripts/gates.py"],  # a repo's forge.toml adds to these
@@ -72,6 +72,12 @@ def config(repo: Path) -> dict:
     return {**DEFAULTS, **own, "high_risk": list(dict.fromkeys([*DEFAULTS["high_risk"], *own.get("high_risk", [])]))}  # a repo adds to the steering files
 
 
+def seam_env(repo: Path) -> dict:
+    """The settings besides seam_cmd that change what a seam run can do, as forge.toml has them now: run() too reads them there at each run, not from a cfg read earlier."""
+    cfg = config(repo)
+    return {k: cfg[k] for k in ("fence", "fence_private", "tmp_root")}
+
+
 def state_dir(repo: Path) -> Path:
     return repo / ".claude" / "forge"
 
@@ -85,12 +91,14 @@ def write_synced(path: Path, text: str, newline: str | None = None) -> None:
 
 
 PLAIN: set[Path] = set()  # the --repo folders that are no checkout top (plain_folder): git started in one would act on the repo around it
+GIT_PLACE = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_PREFIX"}  # set inside a git hook: they lead git to the hook's repo, whatever -C says
 
 
 def _git(repo, args) -> subprocess.CompletedProcess:
     if repo in PLAIN:  # so no ref, worktree or merge of that repo is reached: every git call fails as in a folder in no repo
         return subprocess.CompletedProcess(args, 128, "", f"{repo} is not the top of a git checkout")
-    return subprocess.run(["git", "-c", "core.quotepath=off", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="replace")
+    env = {k: v for k, v in os.environ.items() if k not in GIT_PLACE}
+    return subprocess.run(["git", "-c", "core.quotepath=off", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="replace", env=env)
 
 
 def git(repo, *args: str, check: bool = True) -> str:
@@ -107,6 +115,8 @@ def ok(repo, *args: str) -> bool:
 def plain_folder(given: str | None) -> Path | None:
     """--repo's folder when it is not the top of a git checkout: a command then works on that folder, never on the repo around it (12-25: twelve probe cards on the lane's board). None for a top, or no --repo: guard.repo_roots answers."""
     folder = Path(given or ".").resolve()
+    for name in GIT_PLACE:  # gone from this process too: guard.repo_roots, asked next, starts git with the environment as it is
+        os.environ.pop(name, None)
     PLAIN.discard(folder)  # asked anew
     top = git(folder, "rev-parse", "--show-toplevel", check=False)
     if not given or top and os.path.normcase(Path(top).resolve()) == os.path.normcase(folder):
@@ -125,11 +135,17 @@ class FenceDown(RuntimeError):
 
 
 def repo_tops(cwd: Path) -> tuple[Path, Path] | None:
-    """(the worktree cwd is in, its main repo); None in no repo. Read from the .git files, not through guard.repo_roots: that costs every run two git calls, also where there is no fence."""
+    """(the worktree cwd is in, its main repo); None in no repo. Read from the .git files, not through guard.repo_roots: that costs every run two git calls, also where there is no fence. FenceDown for a link that leads to no git folder: the main repo, and so its fence setting, is then unknown."""
     top = main = next((p for p in (cwd.resolve(), *cwd.resolve().parents) if (p / ".git").exists()), None)
-    if top and (top / ".git").is_file():  # a worktree: .git names its git folder, whose commondir names the main repo's
-        link = top / (top / ".git").read_text(encoding="utf-8").partition(":")[2].strip() / "commondir"
-        main = (link.parent / link.read_text(encoding="utf-8").strip()).resolve().parent if link.exists() else top
+    if top and (top / ".git").is_file():  # a worktree: .git names its git folder, whose commondir names the main repo's (none: a submodule, or a git folder kept apart)
+        link = common = top / ".git"
+        with contextlib.suppress(OSError, ValueError):  # unreadable, not UTF-8 or a NUL in it: common stays a file or a folder without objects
+            link = top / link.read_text(encoding="utf-8").partition(":")[2].strip() / "commondir"
+            common = link.parent
+            if link.exists():
+                common, main = (p := (common / link.read_text(encoding="utf-8").strip()).resolve()), p.parent
+        if not ((common / "HEAD").is_file() and (common / "objects").is_dir()):  # a worktree's own git folder has no objects
+            raise FenceDown(f"forge fence: the worktree link {top / '.git'} -> {link} leads to no git folder")
     return (top, main) if top else None
 
 
@@ -145,7 +161,7 @@ def private_env(cwd: Path) -> dict:
     if not isinstance(cfg["fence_private"], list):
         raise FenceDown("forge fence: fence_private in forge.toml is not a list")
     for entry in map(str, cfg["fence_private"]):
-        path = re.sub(r"^~(?=[\\/]|$)|\$(\w+|\{\w+\})", lambda m: (os.environ.get(m[1].strip("{}")) if m[1] else os.path.expanduser("~")) or "\0", entry)
+        path = re.sub(r"^~(?=[\\/]|$)|\$(\w+|\{\w+\}|)", lambda m: (os.path.expanduser("~") if m[1] is None else os.environ.get(m[1].strip("{}"))) or "\0", entry)  # a $ before no name is refused too
         if not os.path.isabs(path) or re.search(r"[\0-\x1f]", path):
             raise FenceDown(f"forge fence: the fence_private entry {entry!r} in forge.toml does not expand to an absolute path")
         lines.append(f"{entry}\t{os.path.abspath(path)}")
@@ -239,20 +255,41 @@ def _pairs(a: dict, b: dict) -> list[tuple[str, str]]:
     return [(p, q) for x, y, p, q in both if _covered(p, [q]) or _covered(q, [p]) or set(p + q) & set("*?[") and any(_meet(g, h) for g in _reads(x) for h in _reads(y))]
 
 
+def clear(repo: Path, path: Path) -> None:
+    """Free a scratch path: git removes the worktree there; what it cannot remove is renamed to <path>.left-<n> and named on stderr, never deleted. A folder with a junction that leads out of it is not given to git, which would empty the folder the junction points to (12-26, git 2.45). OSError, naming the folder, when the rename fails."""
+    links = [path] * os.path.isjunction(path)
+    for d, names, _ in () if links else os.walk(path):
+        links += [Path(d, n) for n in names if os.path.isjunction(os.path.join(d, n))]
+        names[:] = [n for n in names if Path(d, n) not in links]  # os.walk goes into a junction: one back to a folder above it never ends
+    if all(inside(os.path.realpath(p), [path.parent.resolve() / path.name]) for p in links):
+        git(repo, "worktree", "remove", "--force", str(path), check=False)
+    if os.path.lexists(path) and (links[:1] == [path] or path.is_symlink() or not path.is_dir() or os.listdir(path)):  # an empty folder (a child process still holds it) is free: git adds a worktree in it
+        to = next(p for n in range(1, 10**6) if not os.path.lexists(p := path.with_name(f"{path.name}.left-{n}")))
+        try:
+            os.rename(path, to)
+        except OSError as e:
+            raise OSError(f"could not move the old scratch folder {path}: {e.strerror}") from e  # in the message: the gate records repr(), which leaves out an OSError's file name
+        sys.stderr.buffer.write(f"forge: git did not remove an old scratch folder; moved {path} to {to}\n".encode())
+
+
 @contextlib.contextmanager
 def scratch(repo: Path, name: str, sha: str):
     """A detached worktree at sha under .claude/worktrees/, removed afterwards. FenceDown at its end when run() left a command in it unrun: a check, a probe or a gate then errs, whichever exit it read."""
     path = repo / ".claude" / "worktrees" / f"forge-{name}"
-    git(repo, "worktree", "remove", "--force", str(path), check=False)
-    git(repo, "worktree", "add", "-q", "--detach", "-f", str(path), sha)
+    clear(repo, path)
+    git(repo, "worktree", "add", "-q", "--detach", "-f", "-f", str(path), sha)  # twice: a check killed inside this add leaves its git folder locked
     NOT_RUN.clear()
     try:
         yield path
         if NOT_RUN:
             raise FenceDown(NOT_RUN[0])
     finally:
-        git(repo, "worktree", "remove", "--force", str(path), check=False)
-        git(repo, "worktree", "prune", check=False)
+        try:
+            clear(repo, path)
+        except OSError as e:  # the body's own result or error (green, FenceDown, a time-out) is the one its callers read; the next scratch() here raises if the folder is still held
+            sys.stderr.buffer.write(f"forge: {e}\n".encode())
+        finally:
+            git(repo, "worktree", "prune", check=False)
 
 
 @contextlib.contextmanager
@@ -267,12 +304,19 @@ def box_lock():
         lock and (k.ReleaseMutex(lock), k.CloseHandle(lock))
 
 
-def one_at_a_time(cmd: str, cwd: Path, timeout=None, steps: dict | None = None) -> tuple[int, str]:  # (exit, output) of a seam run, one at a time on the box; the seconds waited for the lock are added to steps["lock_wait"]
+def one_at_a_time(cmd: str, cwd: Path, timeout=None, steps: dict | None = None) -> tuple[int, str]:
+    """(exit, output) of a seam run, one at a time on the box; the seconds waited for the lock are added to steps["lock_wait"], and steps["seam_env"] is the settings it ran under, when known (the caller takes it out)."""
     t0 = time.monotonic()
     with box_lock():
-        if steps is not None:
-            steps["lock_wait"] = round(steps.get("lock_wait", 0.0) + time.monotonic() - t0, 1)
-        return run(cmd, cwd, timeout=timeout)
+        if steps is None:
+            return run(cmd, cwd, timeout=timeout)
+        steps["lock_wait"] = round(steps.get("lock_wait", 0.0) + time.monotonic() - t0, 1)
+        main = repo_tops(cwd)[1]  # as run() finds it
+        env = seam_env(main)  # after the wait, which has no limit: forge.toml can be edited during it
+        got = run(cmd, cwd, timeout=timeout)
+        if env == seam_env(main):  # else edited around the run, and which of the two it read is unknown
+            steps["seam_env"] = env
+        return got
 
 
 TEST_DEF, TEST_FILE = re.compile(r"^[ \t]*(?:async[ \t]+)?def[ \t]+(test\w*)", re.M), re.compile(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", re.I)  # v0.6.43 (12-12 review): any case, as Windows paths
@@ -475,19 +519,26 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
     claimed, base = base, git(repo, "merge-base", cfg["main"], head)
     bad = []  # claims that do not hold on base
     limit = cfg["suite_timeout_min"] * 60  # every run of the check has the suite's timeout
-    seam = (cfg.get("seam_cmd") or "").replace("{base}", base).replace("{head}", head)
+    seam, env = (cfg.get("seam_cmd") or "").replace("{base}", base).replace("{head}", head), None  # env: the settings the last seam_head run had; None when unknown
     pins = f"{cfg['full_cmd']} {' '.join(cfg['pin_tests'])}" if cfg["pin_tests"] and any(matches(p, cfg["pin_paths"]) for p in git(repo, "diff", "--no-renames", "--name-only", f"{base}...{head}", "--").splitlines()) else ""
     seam_head, seam_main, pin_head, steps, reruns, memory, t0 = set(), set(), set(), {"lock_wait": 0.0}, {}, {}, time.monotonic()
     started = datetime.datetime.now().isoformat(timespec="seconds")
     lap = lambda step, value=None: steps.update({step: max(round(time.monotonic() - t0 - sum(steps.values()), 1), 0.0)}) or value  # noqa: E731  # v0.6.10 (H, row 11): each step's seconds since the one before
+
+    def seam_run():
+        nonlocal env
+        got = one_at_a_time(seam, wt, limit, steps)
+        env = steps.pop("seam_env", None)  # out before lap adds up the seconds in steps
+        return got
+
     killed = lambda key, why: f"killed under memory: {key} red on both runs ({' then '.join(memory[key])}); a rerun, not a fix round" if all(memory.get(key, [""])) else why  # noqa: E731  # v0.6.43
     (removed, scoped), weakened = lap("test_diff", (tests_removed(repo, base, head, cfg), tests_weakened(repo, base, head, cfg)))
     types, tcmd, tbase = None, cfg.get("type_cmd") or "", cfg.get("type_baseline", 0)  # kit-check-runs-types: the card's own type check
     try:
         with scratch(repo, f"seam-{slug}", head) if seam else contextlib.nullcontext() as wt:  # a worktree of its own: a file done_when leaves cannot turn the seam green (a gate leans on that pass), nor one the seam leaves done_when
-            seam_exit, seam_out = lap("seam_head", twice(lambda: one_at_a_time(seam, wt, limit, steps), "seam_head", steps, reruns, memory)) if seam else (0, "")
+            seam_exit, seam_out = lap("seam_head", twice(seam_run, "seam_head", steps, reruns, memory)) if seam else (0, "")
             if seam_exit and (seam_head := failed_ids(seam_out)):  # v0.6.9 (W17 5): the same picks on base, without the card's tests
-                seam_main = failed_ids(lap("seam_base", (git(wt, "checkout", "-q", "--detach", "-f", base), one_at_a_time(seam, wt, limit, steps))[1])[1])
+                seam_main = failed_ids(lap("seam_base", (git(wt, "checkout", "-q", "--detach", "-f", base), one_at_a_time(seam, wt, limit, steps), steps.pop("seam_env", None))[1])[1])
         with scratch(repo, f"check-{slug}", head) as wt:
             lap("worktree")
             head_exit = lap("property_head", twice(lambda: run(prop, wt, timeout=limit), "property_head", steps, reruns, memory)[0])
@@ -553,6 +604,7 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
         "ended": datetime.datetime.now().isoformat(timespec="seconds"),
         "steps": {**steps, "total": round(time.monotonic() - t0, 1)},  # a timed-out check has the steps it finished
         **({"seam_cmd": cfg["seam_cmd"]} if "seam_head" in steps else {}),  # the command seam_head ran, as forge.toml had it: a gate leaves out only that very one (gate.seam_passed)
+        **({"seam_env": env} if env and "seam_head" in steps else {}),  # and only under the settings it ran under
         **({"types": types} if types else {}),  # kit-check-runs-types: head, base (run only over the baseline), baseline
     }  # the board only raises it
     put(repo, "checks", slug, out)
@@ -650,10 +702,17 @@ def record(repo: Path, kind: str, slug: str, safe: bool = False) -> dict:
 
 
 def put(repo: Path, kind: str, slug: str, rec, text: bool = False) -> None:
-    """Write a script record under forge/<kind>/: <slug>.json, or <slug>.diff for text."""
-    (state_dir(repo) / kind).mkdir(parents=True, exist_ok=True)
-    body = rec if text else json.dumps(rec, ensure_ascii=False)
-    (state_dir(repo) / kind / f"{slug}.{'diff' if text else 'json'}").write_text(body, encoding="utf-8", newline="")
+    """Write a script record under forge/<kind>/: <slug>.json, or <slug>.diff for text. Synced to a temp file, then swapped in: a crash leaves the old record or the new one."""
+    path = state_dir(repo) / kind / f"{slug}.{'diff' if text else 'json'}"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_synced(tmp := path.with_name(f"{path.name}.tmp"), rec if text else json.dumps(rec, ensure_ascii=False), newline="")
+    for tries in range(60, 0, -1):  # Windows refuses the swap while another process reads the record (board.py's _retry)
+        try:
+            return os.replace(tmp, path)
+        except PermissionError:
+            if tries == 1:
+                raise
+            time.sleep(0.02)
 
 
 def review(repo: Path, slug: str, head: str, verdict: str, blockers: int, mediums: int, model: str, tier_: str = "", round_: int = 0) -> dict:
@@ -850,8 +909,12 @@ def not_the_batch(repo: Path, res: dict) -> str:
     return f"{len(chain)} commit(s) no card made" if chain else "" if at == res["tested_sha"] else "it is not named by its full sha"
 
 
+def first_five(paths: list[str]) -> str:
+    return ", ".join(paths[:5]) + (f", and {len(paths) - 5} more" if len(paths) > 5 else "")
+
+
 def fast_forward(repo: Path, main: str, base: str, tested: str) -> str:
-    """Move main from base to tested, in its folder too when that is on main; "" when done, else why not (nothing has moved). git keeps an uncommitted edit to a file the landing leaves alone, but overwrites a staged file whose name differs from a landed one only in letter case, or that stands where the landing puts a folder (or the other way round): those count as the same file."""
+    """Move main from base to tested, in its folder too when that is on main; "" when done, else why not (main has not moved; a merge git gave up part-way leaves files it wrote, which the reason names and nothing puts back). git keeps an uncommitted edit to a file the landing leaves alone, but overwrites a staged file whose name differs from a landed one only in letter case, or that stands where the landing puts a folder (or the other way round): those count as the same file."""
     state = Path(git(repo, "rev-parse", "--absolute-git-dir"))
     rebased = [p.read_text(encoding="utf-8", errors="replace").strip() for p in state.glob("rebase-*/head-name")]  # HEAD is detached in a rebase, which ends by moving its branch
     if git(repo, "symbolic-ref", "--short", "-q", "HEAD", check=False) != main and f"refs/heads/{main}" not in rebased:
@@ -867,9 +930,14 @@ def fast_forward(repo: Path, main: str, base: str, tested: str) -> str:
     over = lambda paths: {p[:i] for p in map(str.casefold, paths) for i in range(1, len(p) + 1) if p[i : i + 1] in ("", "/")}  # noqa: E731  # each path and every folder above it
     files, folders = {p.casefold() for p in landed}, over(landed)
     if both := sorted(p for p in folder | index if p.casefold() in folders or over([p]) & files):
-        return f"main's working tree has uncommitted changes in files this landing changes: {', '.join(both[:5])}" + (f", and {len(both) - 5} more" if len(both) > 5 else "")
+        return f"main's working tree has uncommitted changes in files this landing changes: {first_five(both)}"
+    absent = {p for p in landed if not os.path.lexists(repo / p)}
     r = _git(repo, ("merge", "--ff-only", "--no-autostash", "-q", tested))  # an autostash would unstage and rewrite the edits
-    return f"git refused the fast-forward of main: {(r.stderr + r.stdout).strip()}" if r.returncode else ""
+    if not r.returncode:
+        return ""
+    differ = {*_git(repo, (*diff, "HEAD", "--")).stdout.split("\0")} & landed  # none did before the merge (both, above)
+    wrote = sorted(differ | {p for p in absent if os.path.lexists(repo / p)})  # git diff does not show a file the landing adds
+    return f"git refused the fast-forward of main: {(r.stderr + r.stdout).strip()}" + (f"; main's folder may be half written, these files now differ from main's commit: {first_five(wrote)}" if wrote else "")
 
 
 def merge(repo: Path, gate: str, cfg: dict) -> tuple[int, dict]:

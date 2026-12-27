@@ -23,7 +23,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from board import board_reds, in_gate, load, move
-from close import MEM_HALVE, alive, alone_cmd, born, cleanup, config, failed_ids, git, main_reds, matches, mem_used, merge_card, plain_folder, read_json, record, run, scratch, stale, state_dir, type_count, write_synced
+from close import MEM_HALVE, TEST_FILE, alive, alone_cmd, born, cleanup, config, failed_ids, git, main_reds, matches, mem_used, merge_card, plain_folder, put, read_json, record, run, scratch, seam_env, stale, state_dir, type_count, write_synced
 from guard import repo_roots
 
 MAX_CARDS = 3
@@ -128,9 +128,11 @@ def file_seconds(xml: Path, wt: Path, cmd: str, picked=()) -> dict:
 
 
 def seam_passed(repo: Path, wt: Path, base: str, res: dict, cfg: dict) -> dict:
-    """{seam_cmd: when the check ended}, if the check of the gate's only card passed that very command (the text its record names, and still seam_cmd now) at the first try on the very files under test, from the same base; {} when any of it is missing or different, and the suite then runs."""
+    """{seam_cmd: when the check ended}, if the check of the gate's only card passed that very command (the text its record names, and still seam_cmd now) at the first try on the very files under test, from the same base, under the settings forge.toml has now (seam_env); {} when any of it is missing or different, and the suite then runs."""
     card, rec = res["included"][0], record(repo, "checks", res["included"][0]["slug"], True)
-    same = [rec.get(k) for k in ("slug", "head_sha", "base_sha", "seam_cmd")] == [card["slug"], card["head_sha"], base, cfg["seam_cmd"]] and git(wt, "rev-parse", f"{res['tested_sha']}^{{tree}}") == git(wt, "rev-parse", f"{card['head_sha']}^{{tree}}")
+    same = [rec.get(k) for k in ("slug", "head_sha", "base_sha", "seam_cmd", "seam_env")] == [card["slug"], card["head_sha"], base, cfg["seam_cmd"], seam_env(repo)] and git(wt, "rev-parse", f"{res['tested_sha']}^{{tree}}") == git(
+        wt, "rev-parse", f"{card['head_sha']}^{{tree}}"
+    )
     green = rec.get("ok") is True and rec.get("seam_red_on_main") == [] and isinstance(s := rec.get("steps"), dict) and "seam_head" in s and isinstance(r := rec.get("reruns"), dict) and "seam_head" not in r and isinstance(rec.get("ended"), str)
     return {cfg["seam_cmd"]: rec["ended"]} if same and green and len(res["included"]) == 1 and not res["conflicts"] and not res["unchecked"] else {}
 
@@ -140,7 +142,8 @@ def named_suites(wt: Path, base: str, res: dict, cfg: dict, folder: Path | None 
     limit, tested, bad, folder = cfg["suite_timeout_min"] * 60, res["tested_sha"], [], folder or wt
 
     def touching(glob: str, rev: str) -> bool:
-        return any(matches(p, [glob]) for p in git(wt, "diff", "--no-renames", "--name-only", rev, "--").splitlines())
+        names = git(wt, "diff", "--no-renames", "--line-prefix=:", "--name-only", "-z", rev, "--").split("\0")  # the prefix: git() strips, and the first name may begin with U+2028
+        return any(matches(p.removeprefix(":"), [glob]) for p in names if p)
 
     def go(cmd: str, rev: str) -> tuple[int, set[str], str]:
         git(wt, "checkout", "-q", "--detach", "-f", rev)
@@ -190,24 +193,30 @@ def type_step(wt: Path, res: dict, cfg: dict) -> list[str]:
 
 
 def pick_scope(repo: Path, wt: Path, base: str, res: dict, cfg: dict, cards: list) -> tuple[list[str], str]:
-    """select_cmd: (test files, "") to run only those, or ([], why) for the full suite. Full when the diff touches a high_risk or full_globs path,
+    """select_cmd: (test files, "") to run only those, or ([], why) for the full suite. Full when the diff touches a high_risk or full_globs path, or loses a file under test_globs (deleted, renamed, moved or made a link: what it was picked for would go unrun),
     full_every selected gates passed since the last full run, the selector fails or prints FULL, nothing is selected, a card's check record cannot be read, or a tests-only card's
     batch diff holds a file that is no test_*.py under test_globs. Always adds the cards' done_when test files and the tests the diff changes."""
-    diff = git(wt, "diff", "--no-renames", "--name-only", base, res["tested_sha"], "--").splitlines()
+    raw = git(wt, "diff", "--no-renames", "--raw", "-z", base, res["tested_sha"], "--").split("\0")  # ":<old mode> <new mode> ...", path, ...: a path may hold U+2028 or U+0085
+    diff, modes = raw[1::2], [m.split()[1] for m in raw[:-1:2]]
+    lost = [p for p, mode in zip(diff, modes, strict=True) if matches(p, cfg["test_globs"]) and not mode.startswith("100")]  # no regular file in the tested tree; git's word, since Windows still finds the old name after a case-only rename
     risky = sorted(p for p in diff if matches(p, [*cfg["high_risk"], *cfg["full_globs"]]))
     other = [p for p in diff if not (re.search(r"(^|/)test_[^/]*\.py$", p) and matches(p, cfg["test_globs"]))]  # conftest, helpers, data, product
+    if lost:  # the reason must name the lost file: a *_test.py beside it is no reason of its own, and a lost one comes first
+        other = sorted((p for p in other if not (TEST_FILE.search(p) and matches(p, cfg["test_globs"]))), key=lambda p: p not in lost)
     for c in cards:  # tests-only card: picked tests when the whole diff is test files (was v0.6.9: always full); an unreadable record is unknown, so full
         if not (rec := record(repo, "checks", c["slug"], True)) or rec.get("tests_only") and other:
             return [], f"{c['slug']} is tests only and the diff holds {other[0]}" if rec else f"{c['slug']} has no readable check record"
     if risky:
         return [], f"diff touches {risky[0]}"
+    if lost:
+        return [], f"the diff deletes, renames or moves {', '.join(lost)}, a path under test_globs"
     if read_json(state_dir(repo) / "select_state.json", {}, FileNotFoundError).get("selected_passed", 0) >= cfg["full_every"]:
         return [], f"{cfg['full_every']} selected gates passed since the last full run"
     try:
         code, out = run(cfg["select_cmd"].replace("{base}", base).replace("{head}", res["tested_sha"]), wt, timeout=cfg["suite_timeout_min"] * 60)
     except Exception as exc:
         return [], f"selector crashed: {exc!r}"
-    lines = [ln.strip().replace("\\", "/") for ln in out.splitlines()]
+    lines = [ln.strip(" \t\r").replace("\\", "/") for ln in out.split("\n")]  # not splitlines() or a bare strip(): both take U+2028 and U+0085, which a name may hold
     if code or "FULL" in lines:
         return [], f"selector exit {code}" if code else "selector said FULL"
     chosen = {ln for ln in lines if ln.endswith(".py") and (wt / ln).is_file()}
@@ -272,7 +281,7 @@ def run_gate(repo: Path, gate: str) -> dict:
             recheck_reds(repo, wt, base, cfg, folder, tmp)
             if cfg["select_cmd"] and res["status"] == "green":  # the counter full_every reads
                 left = 0 if res["scope"] == "full" else read_json(state_dir(repo) / "select_state.json", {}, FileNotFoundError).get("selected_passed", 0) + 1
-                (state_dir(repo) / "select_state.json").write_text(json.dumps({"selected_passed": left}), encoding="utf-8")
+                put(repo, "", "select_state", {"selected_passed": left})  # forge/select_state.json
             return res
     except Exception as exc:
         res.update(status="error", error=repr(exc))

@@ -1,8 +1,8 @@
 """The network fence: with `fence = true` in forge.toml, close.fence_env puts this folder first on the PYTHONPATH of a check, a gate and the loop's Claude session, and Python runs this file before any test. A connection, datagram or name lookup to another machine then raises PermissionError "forge fence:
 refused <host>" before anything leaves; 127.0.0.0/8, ::1 and localhost stay open. An audit hook does most of it: it cannot be taken out again. Two roads raise no event in time and are closed at their module: a name given to socket.connect, sendto or
 bind (looked up first) and asyncio on Windows (ConnectEx and friends in _overlapped). Those two modules are kept: a test that drops them from sys.modules gets the same ones back.
-The private folders: close.fence_env hands on forge.toml's `fence_private` in FORGE_FENCE_PRIVATE. Opening, listing, copying, moving, linking or connecting sqlite (ATTACH too) to anything in or under an entry raises "forge fence: refused a path in
-<entry>", whatever the spelling; of an entry and an open folder (the run's worktree, the gate's folders) the deepest one that holds the path decides. With a list, a Windows share (it can be this disk) opens only in an open folder. The kit's own scripts (those beside this folder, and the copy in a worktree of its repo) open private folders too: they are the guard hook and the board of a fenced session. What they start does not.
+The private folders: close.fence_env hands on forge.toml's `fence_private` in FORGE_FENCE_PRIVATE. Opening, truncating, listing, copying, moving, linking or connecting sqlite (ATTACH too) to anything in or under an entry raises "forge fence: refused a path in
+<entry>", whatever the spelling; of an entry and an open folder (the run's worktree, the gate's folders) the deepest one that holds the path decides. With a list, a Windows share (it can be this disk) opens only in an open folder. The kit's own scripts (those beside this folder, and those of the same name in a worktree's .claude/kit) open private folders too: they are the guard hook and the board of a fenced session. What they start does not.
 Limits: it stops accidents and careless code, not a determined builder. Python only. Not covered: a Python started with -I, -E or -S, on its command line or from a script's first line (py reads its #! switches), and one started with a
 cleaned environment (a builder's command can clear PYTHONPATH): they never read this file and run without a fence, and no command is refused for its text. Nor are what a .pth file itself does (Python runs those before this file; a socket module one of them imported is fenced here), programs that are
 not Python (Chromium, node, git, curl), ctypes, and Windows shares when no folder is private. For the private folders, nor are: a file SQLite opens by itself (its journal) or another C extension does, a file handle opened elsewhere, a hard link made
@@ -12,7 +12,7 @@ before the run, os.stat and deleting (no content is read); os.walk and glob drop
 import _socket
 import os
 import sys
-from os.path import abspath, normcase, realpath  # kept here: a test may patch os.path
+from os.path import abspath, isfile, normcase, realpath  # kept here: a test may patch os.path
 
 LOCAL = (bytes(4), bytes(16), bytes(15) + b"\x01")  # 0.0.0.0, :: and ::1
 V4_LOOPBACK = (b"\x7f", bytes(10) + b"\xff\xff\x7f")  # 127.0.0.0/8, and the same written as IPv6
@@ -48,7 +48,7 @@ def check_address(address, digits=False):
         check_host(address[0], digits)
 
 
-PATHS = {"open": 1, "os.listdir": 1, "os.scandir": 1, "sqlite3.connect": 1, "os.rename": 2, "os.link": 2, "_winapi.CopyFile2": 2, "_winapi.CreateFile": 1}  # event: how many paths it starts with (shutil.copy2 raises only the last)
+PATHS = {"open": 1, "os.listdir": 1, "os.scandir": 1, "sqlite3.connect": 1, "os.rename": 2, "os.link": 2, "_winapi.CopyFile2": 2, "_winapi.CreateFile": 1, "os.truncate": 1}  # event: how many paths it starts with (copy2 raises only CopyFile2)
 ROOTS = {}  # a folder or file, as plain() writes it: its fence_private entry, or "" for one that stays open
 
 
@@ -181,8 +181,8 @@ def fence_sqlite():
 
 
 try:
-    script, kit = plain(realpath(sys.argv[0])), plain(realpath(__file__)).rsplit(os.sep, 2)[0]  # sys.argv[0] is "-c" or "-m" for those two
-    own = script.endswith(".py") and ((at := script.rpartition(os.sep)[0]) == kit or at.startswith(normcase(kit.rpartition(os.sep)[0] + "/worktrees/")) and at.endswith(normcase("/.claude/kit")))
+    (at, _, name), kit = plain(realpath(sys.argv[0])).rpartition(os.sep), plain(realpath(__file__)).rsplit(os.sep, 2)[0]  # sys.argv[0] is "-c" or "-m" for those two
+    own = name.endswith(".py") and (at == kit or isfile(kit + os.sep + name) and at.startswith(normcase(kit.rpartition(os.sep)[0] + "/worktrees/")) and at.endswith(normcase("/.claude/kit")))
     for line in filter(None, "" if own else os.environ.get("FORGE_FENCE_PRIVATE", "").split("\n")):
         entry, path = line.split("\t")
         for root in (plain(path), plain(realpath(path))):
