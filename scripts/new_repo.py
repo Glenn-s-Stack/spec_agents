@@ -4,7 +4,7 @@
     py -3.12 scripts/new_repo.py NAME --dest DIR
 
 Writes DIR/NAME/ and makes its first commit on `main`: a src/<pkg>/ package with
-one module, one test, pyproject (ruff 0.16.6 / pyright 1.1.411 pinned, spec-agents
+a start command named after the app, its tests, pyproject (ruff 0.16.6 / pyright 1.1.411 pinned, spec-agents
 pinned to the current release tag), the stack's .pre-commit-config.yaml,
 AGENTS.md + CLAUDE.md stub + docs/, byte copies of the two drift scripts, then `git init -b main`, the Forge v2 kit install, and a commit.
 
