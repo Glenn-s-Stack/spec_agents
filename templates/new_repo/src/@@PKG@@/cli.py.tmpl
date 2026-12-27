@@ -1,0 +1,23 @@
+"""The start command: `@@NAME@@`, or `python -m @@PKG@@` from a checkout."""
+
+import argparse
+from importlib.metadata import PackageNotFoundError, version
+
+
+def app_version() -> str:
+    """The installed version; pyproject.toml is the only place it is typed."""
+    try:
+        return version("@@NAME@@")
+    except PackageNotFoundError:
+        return "(not installed)"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="@@NAME@@")
+    parser.add_argument("--version", action="store_true", help="print the version and exit")
+    args = parser.parse_args(argv)
+    if args.version:
+        print("@@NAME@@", app_version())
+    else:
+        parser.print_help()
+    return 0
