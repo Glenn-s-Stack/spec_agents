@@ -1,0 +1,6 @@
+# Filed by the driver 3035d71c 2026-12-26: Boarded by the driver 3035d71c 12-26 22:1x (hand-off 2026-12-26-lift-all-apps wave 2, the five cards Glenn released with the defaults of 09:20, decisions 3, 4, 6 and 9).
+goal = "Wave 2 cards released by Glenn's 12-26 answers (hand-off 2026-12-26-lift-all-apps)"
+opened = "2026-12-26"
+cards = [
+  "ship-sa-dependabot-actions",
+]
