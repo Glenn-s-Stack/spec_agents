@@ -1,9 +1,9 @@
 # spec_agents — Canonical Conventions
 
 What `spec_agents` expects of itself and of its consumers. These are the
-defaults across the canonical stack (`spec_agents`, `spectacular`,
-`personal_os`, `photo_archive`, planned `dictionary`). Deviations should
-be justified per-repo, not adopted casually.
+defaults for `spec_agents`, `personal_os` and every app made with
+`scripts/new_repo.py`. Deviations should be justified per-repo, not
+adopted casually.
 
 **Authoritative architectural posture** lives in
 [../../planning/v2-charter.md](../../planning/v2-charter.md) (the v2
@@ -14,15 +14,13 @@ operational implications.
 
 **Drift discipline** lives in
 [../../planning/agent-task/agent-templates/lenses/drift-audit.md](../../planning/agent-task/agent-templates/lenses/drift-audit.md):
-run it at session start and task close. The verification template now
-requires a drift check before declaring a task ready-to-merge.
+run it at session start and task close.
 
 XR-006 executed 2026-05-20: `AGENTS.md` is the canonical session-start
 doc per repo; `CLAUDE.md` is a one-line pointer stub. This
-`CONVENTIONS.md` is mirrored into `spectacular` and `personal_os`
-verbatim except for the "public surface" relative path. When updating,
-update all three copies in the same commit. The drift-audit lens flags
-divergence.
+`CONVENTIONS.md` has one mirrored copy, in `personal_os`, verbatim except
+for the "public surface" relative path. When updating, update both
+copies together. The drift-audit lens flags divergence.
 
 ---
 
@@ -31,7 +29,8 @@ divergence.
 - **Python ≥ 3.12.** Use modern syntax (`str | None`, `match`, parametric
   type aliases). No `typing.Optional`, no `typing.List`.
 - **Type hints are not optional.** Every public function annotates its
-  signature; pyright strict catches escapees in CI.
+  signature; pyright runs in CI in its default mode, which does not flag a
+  missing annotation, so review catches those.
 
 ## Lint and format
 
@@ -41,8 +40,8 @@ divergence.
   - `select = ["E", "F", "I", "UP", "B", "SIM"]`
   - `ignore = ["E501"]` (line length warnings ignored — ruff-format is the truth)
 - **Ruff-format** is the formatter. Never hand-format.
-- **Pyright strict** for `src/`. The pyproject config is checked in; consumers
-  inherit it via editable install.
+- **Pyright** in its default mode for `src/`, run in CI. Each repo has its own
+  config, checked in with its `pyproject.toml`.
 - **Toolchain pins** (stack-tooling-1, 2026-09-10): `ruff==0.16.6` and
   `pyright==1.1.411`, exact in `pyproject.toml` `[dev]`; `ruff-pre-commit` rev
   `v0.16.6` and `pre-commit-hooks` `v6.0.0` in `.pre-commit-config.yaml`; the same
@@ -90,7 +89,7 @@ Pinned in [`spec_agents/docs/CURRENT_STATE.md`](CURRENT_STATE.md).
 
 ## Logging
 
-- **structlog** with the JSON-capable processor chain (`spec_agents.logging.setup`).
+- **structlog** with the JSON-capable processor chain (`spec_agents.logging.configure_logging`).
 - No `print()` in library code. No bespoke loggers.
 - Never log secret values. Never log full request bodies that may contain PII.
 
@@ -124,7 +123,9 @@ Pinned in [`spec_agents/docs/CURRENT_STATE.md`](CURRENT_STATE.md).
 ## Secrets
 
 - **Never** commit secrets. `detect-secrets` enforces this at commit time.
-- All secrets live in `.env` (gitignored). Each repo ships `.env.example`.
+- Secrets live in the OS keyring (service `claude-stack`); read them with
+  `spec_agents.secrets.get_secret`. It falls back to an environment variable of
+  the same name, which a local `.env` (gitignored) may supply.
 - Rotation cadence: 90 days (calendar reminder per XR-002).
 
 ## When in doubt
