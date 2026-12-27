@@ -1,0 +1,100 @@
+"""Where this app keeps its files: the user's folder, never the program's own.
+
+The first of these that applies decides:
+
+1. The env var `<PACKAGE NAME IN CAPITALS>_HOME`: config, data, cache and logs inside it.
+2. A packaged (frozen) program with a file named `portable.txt` beside it: the same four
+   inside `userdata` in that folder.
+3. `data_dir = '...'` in config.toml in the default config folder: moves the data folder only.
+4. The operating system's usual folder for the user.
+
+Nothing here creates a folder; the code that writes a file does that.
+"""
+
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+_APP = "@@NAME@@"
+_HOME_VAR = "@@PKG@@".upper() + "_HOME"
+_PORTABLE = "portable.txt"
+
+# kind: (XDG variable, its fallback under the home folder)
+_XDG = {
+    "config": ("XDG_CONFIG_HOME", ".config"),
+    "data": ("XDG_DATA_HOME", ".local/share"),
+    "cache": ("XDG_CACHE_HOME", ".cache"),
+    "logs": ("XDG_STATE_HOME", ".local/state"),
+}
+
+
+def config_dir() -> Path:
+    return _dir("config")
+
+
+def data_dir() -> Path:
+    if _chosen_root() is None:
+        moved = _configured_data_dir()
+        if moved is not None:
+            return moved
+    return _dir("data")
+
+
+def cache_dir() -> Path:
+    return _dir("cache")
+
+
+def log_dir() -> Path:
+    return _dir("logs")
+
+
+def _dir(kind: str) -> Path:
+    root = _chosen_root()
+    return _default(kind) if root is None else root / kind
+
+
+def _chosen_root() -> Path | None:
+    """The one folder that holds all four, when the env var or portable.txt asks for it."""
+    home = os.environ.get(_HOME_VAR)
+    if home:
+        return Path(home)
+    if getattr(sys, "frozen", False):
+        folder = Path(sys.executable).parent
+        # The listing makes the name exact on a file system that ignores case.
+        if (folder / _PORTABLE).is_file() and _PORTABLE in os.listdir(folder):
+            return folder / "userdata"
+    return None
+
+
+def _default(kind: str) -> Path:
+    if sys.platform == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+        return base / _APP / kind
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / _APP / kind
+    var, fallback = _XDG[kind]
+    base = Path(os.environ.get(var, ""))
+    # The XDG standard says to ignore a relative path.
+    return (base if base.is_absolute() else Path.home() / fallback) / _APP
+
+
+def _configured_data_dir() -> Path | None:
+    """`data_dir` from config.toml. A bad file is an error: silently using the default
+    folder would look like the user's data was gone."""
+    config = _default("config") / "config.toml"
+    try:
+        # utf-8-sig: Notepad may put a byte order mark first, which tomllib refuses.
+        settings = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise ValueError(f"cannot read {config}: {exc}") from exc
+    if "data_dir" not in settings:
+        return None
+    value = settings["data_dir"]
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{config}: data_dir must be a folder path in quotes")
+    # A relative path counts from the config folder, not from wherever the app was started.
+    return config.parent / Path(value).expanduser()
