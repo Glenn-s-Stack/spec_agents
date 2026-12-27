@@ -62,7 +62,7 @@ KIT_MODULES, KIT_ALL = {s[:-3] for s in KIT_SCRIPTS} | {"board"}, KIT_SCRIPTS | 
 FILE_WRITERS, DATA_READERS = {"cp", "mv", "rm", "rmdir", "mkdir", "touch", "install", "rsync", "truncate", "ln", "dd"}, {"cat", "tee", "cp"}  # plain file writers: the only readers whose heredoc body is data, not a script
 GIT_VALUED, CARD_REFS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"}, "refs/heads/card/"
 OUTPUT_VERBS, WRAPPERS = {"diff", "log", "show", "format-patch", "shortlog"}, {"env", "command", "exec", "time", "nohup", "xargs", "timeout", "nice"}  # `--output=FILE` / `-o DIR` write a file the settings' allow rules never see
-BOARD_WRITES, PRIVILEGED = {"add", "move", "start", "sync", "plan"}, {"runner"}  # agent_type values trusted with the kit scripts; no agent_type is the operator's own session
+BOARD_WRITES, PRIVILEGED = {"add", "move", "start", "sync", "plan", "--start"}, {"runner"}  # --start: board.py queue's; agent_type values trusted with the kit scripts; no agent_type is the operator's own session
 
 _assign = "|".join(SECRET_VARS)
 SECRET_SET = re.compile(
@@ -457,7 +457,7 @@ def check_trust_boundary(payload, env) -> str | None:
             if hit := next((s for s in scripts if s in KIT_SCRIPTS), None):
                 return f"a {agent} agent may not run {hit}; the workflow's runner does, from the records"
             if "board.py" in scripts and BOARD_WRITES & {w.lower() for w in words[1:]}:
-                return f"a {agent} agent may not move cards; board.py add, move, start and sync are the runner's"
+                return f"a {agent} agent may not move cards; board.py add, move, start, queue --start and sync are the runner's"
             code = " ".join(words[j + 1] for j, w in enumerate(words[:-1]) if w == "-c" and INTERP.fullmatch(name))
             if re.search(r"\.claude[/\\]|\.git[/\\]|CLAUDE\.md", code):
                 return f"a {agent} agent may not run inline code that names .claude/, .git/ or CLAUDE.md"
@@ -481,6 +481,9 @@ def kit_reshaped(command: str, cwd: Path) -> str | None:
     return None
 
 
+PYTEST_MAX_FILES = 5  # the most test files one builder pytest call may name
+
+
 def _pytest_runs(command: str) -> list[list[str]]:  # the simple commands that run pytest (the program, or an interpreter's -m pytest), each cut before its first redirect
     runs = [w for w in segments(command) if _name(w[0]) == "pytest" or INTERP.fullmatch(_name(w[0])) and ("-mpytest" in w or ("-m", "pytest") in zip(w, w[1:], strict=False))]
     return [w[: next((j - w[j - 1].isdigit() for j, x in enumerate(w) if x in REDIRECTS | OTHER_REDIRECTS), len(w))] for w in runs]
@@ -495,14 +498,17 @@ def check_narrow_pytest(payload, env) -> str | None:  # v0.6.30 (11-27: a builde
     if any(not w.isdigit() or int(w) > 1 for w in workers):
         return "at most 1 pytest worker (-n 1) in your own runs: the box runs many builders at once and RAM must stay under 75%; the gate runs the full suite"
     for words in _pytest_runs(command) if command and payload.get("agent_type") == "builder" else []:  # v0.6.38: since 12-01, 916 builder runs named six or more test files or none (3,574 minutes)
-        from board import config, load  # lazy: close, which board imports, imports guard at its top
+        from board import load  # lazy: close, which board imports, imports guard at its top
 
         n = len({f for prev, w in zip(words, words[1:], strict=False) if prev not in ("--ignore", "--deselect") and not w.startswith("-") and not set(f := w.split("::")[0]) & set("*?") and f.endswith(".py")})
-        cap, building = int(m) if (m := str(config(root := repo_roots(Path(payload.get("cwd") or os.getcwd()), env)[0])["pytest_max_files"])).isdigit() else 5, [c for c in load(root) if c.get("status") == "building"]
-        if not (0 < n <= cap or {"--collect-only", "--co", "--version", "--help"} & set(words) or any({w for w in words if w[:1] != "-"} == {w for w in d if w[:1] != "-"} for c in building for d in _pytest_runs(c.get("done_when") or ""))):
+        root = repo_roots(Path(payload.get("cwd") or os.getcwd()), env)[0]
+        building = [c for c in load(root) if c.get("status") == "building"]
+        if not (
+            0 < n <= PYTEST_MAX_FILES or {"--collect-only", "--co", "--version", "--help"} & set(words) or any({w for w in words if w[:1] != "-"} == {w for w in d if w[:1] != "-"} for c in building for d in _pytest_runs(c.get("done_when") or ""))
+        ):
             wrapper, cards = "; run them through `py -3.12 scripts/bt.py <test files>`" * (root / "scripts" / "bt.py").exists(), "".join(f"; a building card's done_when, allowed word for word: {c['slug']}: {c.get('done_when')}" for c in building[:4])
             unread = "; a list from xargs or a variable counts as none: write the names out" * (n == 0)
-            return f"this pytest command names {n} test files; a builder's names 1 to {cap} (forge.toml pytest_max_files){unread}{wrapper}{cards}"
+            return f"this pytest command names {n} test files; a builder's names 1 to {PYTEST_MAX_FILES}{unread}{wrapper}{cards}"
     return None
 
 

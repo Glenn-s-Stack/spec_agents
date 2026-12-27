@@ -19,7 +19,7 @@ const KIT = 'py -3.12 .claude/kit'
 const T = type => ({ type })
 const RUN = { type: 'object', required: ['output'], properties: { output: T('object'), exit: T('integer') } }
 const BUILD = { type: 'object', required: ['slug', 'base_sha', 'head_sha', 'blocked'], properties: {
-  slug: T('string'), branch: T('string'), base_sha: T('string'), head_sha: T('string'), worktree: T('string'),
+  slug: T('string'), base_sha: T('string'), head_sha: T('string'), worktree: T('string'),
   blocked: T(['string', 'null']), red_on_main: { type: 'array', items: T('string') },  // v0.6.12 (R5): ids the landing's selection fails that fail on the base too
   outside_edits: { type: 'array', items: { type: 'object', required: ['file', 'sentence'], properties: { file: T('string'), sentence: T('string') } } },  // changed outside risk_paths, with the property's sentence that requires it
   outside_needed: { type: 'array', items: { type: 'object', required: ['file', 'reason'], properties: { file: T('string'), reason: T('string') } } } } }  // needed, but not the builder's to change
@@ -135,7 +135,7 @@ async function attempt(label, phase, prompt, effort = 'medium') {  // each build
 // `before` is the card's launch count before this launch. A builder call that threw started no agent (K4b-2: 2026-10-16 every
 // card threw before any work and was parked at 3 launches), so the launch is given back; one that returned nothing may have worked, and counts.
 async function builder(lines, slug, label, before, phase = 'Build') {  // phase 'Gate' for the gate chain's own rounds
-  const [b, threw] = await attempt(label, phase, lines.join('\n'), before ? 'medium' : sync.first_effort || 'medium')  // first_effort: a first launch only
+  const [b, threw] = await attempt(label, phase, lines.join('\n'))
   if (threw) return backToReady(slug, 'builder did not start (infrastructure failure)', phase, { launches: before })
   if (b === null) return backToReady(slug, 'builder did not return (infrastructure failure)', phase)
   return b.blocked ? park(slug, `builder: ${whyBlocked(b)}`, phase) : b
@@ -155,7 +155,7 @@ const KIT_MOVES = slug => `Begin each commit subject with \`${slug}: \`. Commit 
 const TRIPWIRES = 'Last, after your other tests and right before you commit, run `py -3.12 -X utf8 scripts/bt.py --tripwires`: the test files that most often turned this repo\'s gates red (scripts/tripwires.txt, rebuilt each week). Fix what it turns red; a test that is red at your base too goes in "red_on_main".'  // v0.6.44 (Fable review action 2): 96% of builders ran raw pytest and a slip cost a whole gate
 const landingRun = base => [landingSel(base), sync.tripwires ? TRIPWIRES : ''].filter(Boolean).join('\n')
 const landingSel = base => sync.lane && sync.lane.select ? ['Before you reply, run the tests a landing runs for your change:',  // v0.6.12 (R5): before it replies, a builder runs the selection a landing runs for its diff (the gate's select_cmd and full_cmd: board.py plan's `lane`).
-  `\`${sync.lane.select.replace('{base}', base).replace('{head}', 'HEAD')}\` prints test files (FULL: run done_when and the test files you touched instead); run \`${sync.lane.run.replace(/(\s(?:-n|--numprocesses)[=\s]*)(\d+)/, (m, a, n) => a + Math.min(+n, 1))} <those files>\` in quiet foreground calls of at most 5 test files each (forge.toml pytest_max_files; the guard refuses more).`,  // v0.6.37 (11-30): at most 1 xdist worker in a builder's own run (v0.6.29: 2) (a -n 3 one over 131 files held 6 GB at 90% RAM used)
+  `\`${sync.lane.select.replace('{base}', base).replace('{head}', 'HEAD')}\` prints test files (FULL: run done_when and the test files you touched instead); run \`${sync.lane.run.replace(/(\s(?:-n|--numprocesses)[=\s]*)(\d+)/, (m, a, n) => a + Math.min(+n, 1))} <those files>\` in quiet foreground calls of at most 5 test files each (the guard refuses more).`,  // v0.6.37 (11-30): at most 1 xdist worker in a builder's own run (v0.6.29: 2) (a -n 3 one over 131 files held 6 GB at 90% RAM used)
   `Run each test that fails there alone at your base (\`git switch --detach ${base}\`, the test, then \`git switch --detach <your head>\`): one that fails there too is red on main,`,
   'not yours: list it in "red_on_main" and leave it; fix every other failure before you reply.'].join('\n') : ''
 const noteReds = (slug, b) => b && (b.red_on_main || []).length && log(`${slug}: red on main, not this card's: ${b.red_on_main.slice(0, 5).join(', ')}`)

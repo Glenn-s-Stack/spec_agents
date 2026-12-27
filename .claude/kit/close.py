@@ -32,14 +32,11 @@ from guard import inside, local, repo_roots
 
 DEFAULTS = {
     "main": "main",
-    "first_effort": "medium",  # card-loop.js builds a card's first launch at this effort, every later round at medium; "low" or "" in forge.toml
     "review_readers": 0,  # 1 to 3: cheap read-only readers (agents/reader.md) look at a high-tier card before its first review; the reviewer runs what they found
     "second_pass": False,  # true: a second builder reads and repairs a green low-tier card with product code once before the gate (card-loop.js stageSecond)
     "full_cmd": "py -3.12 -m pytest -q",
-    "pytest_max_files": 5,  # pytest_max_files: the most test files one builder pytest call may name (guard.py narrow-pytest)
     "fence": False,  # true: a Python that close.run (check, probe, seam, selector, gate) or a builder's session starts cannot reach another machine (kit/fence/sitecustomize.py, which names its limits)
     "fence_private": [],  # with fence: folders or files such a Python cannot open, list or connect to, e.g. ["~/notes", "$ONEDRIVE/tax"]; the run's worktree and the gate's folders stay open. One that is not absolute once ~ and $NAME are expanded, or that holds any other $, stops the run (a share such as //host/C$/x: put it in a $NAME)
-    "import_cmd": "",  # e.g. py -3.12 -c "import pkg; print(pkg.__file__)"
     "test_globs": ["tests/*", "*test_*.py", "*_test.py"],
     "high_risk": [".claude/*", "CLAUDE.md", "AGENTS.md", "pyproject.toml", "pytest.ini", "tox.ini", "setup.cfg", "conftest.py", "*/conftest.py", ".pre-commit-config.yaml", ".gitattributes", "scripts/gates.py"],  # a repo's forge.toml adds to these
     "harness_globs": [".claude/*", "kit/*"],
@@ -50,14 +47,12 @@ DEFAULTS = {
     "rebuild": "",  # e.g. py -3.12 tools/rebuild_data.py: the command that regenerates committed data; builder.md tells builders to run it (and commit the result) when a card changes how that data is made. Optional
     "seam_cmd": "",  # e.g. py -3.12 scripts/seam_tests.py {base} {head} --run: run on the card's head in the check ({base}/{head} = SHAs); a non-zero exit is a check reason. Catches tests the gate skips (browser, offgate). Optional
     "select_cmd": "",  # e.g. py -3.12 scripts/select_tests.py {base} {head}: run in the gate worktree after the merge; stdout = test files (one per line) for full_cmd, `FULL` or a non-zero exit = the full suite. Optional (v0.6.0)
-    "full_globs": ["tests/conftest.py", "pyproject.toml", ".claude/kit/*", "kit/*"],  # a diff touching these (or a high_risk glob) runs the full suite even with select_cmd
     "full_every": 10,  # with select_cmd: the full suite runs once this many selected gates passed since the last full run
     "tmp_root": "",  # the gate's pytest basetemp root ($VARS expand); empty = .claude/forge/gates/<gate>/tmp
     "pin_paths": [],  # v0.6.27 (R1b): globs of the data the pins count (web/data/*, pack/*); a card whose diff touches one also runs pin_tests in its check
     "pin_tests": [],  # v0.6.4 (K14): test files that only pin data (counts, manifests, allow-lists); a gate red on these alone gets a pin round
     "pin_check_tests": [],  # v0.6.36 (K4): the tests a card's check runs when its diff touches pin_paths; empty = pin_tests, as before. The pin round (gate.py pin_only) reads pin_tests only, so that list can stay the pure pin files
     "overlap_low": False,  # v0.6.4 (K14): two low-tier cards whose risk_paths overlap off every serial path build side by side; the gate merges them in turn
-    "red_hold_h": 0,  # v0.6.45: hours a test may stay red on main before the queue launches only red cards and Glenn's asks; 0 = never hold
     "serial_paths": [],  # with overlap_low: paths (globs) whose cards never overlap, on top of high_risk (star-import modules, gate scripts)
 }
 VERDICTS = ("accept", "fix", "park")
@@ -186,6 +181,19 @@ def fence_env(cwd: Path, env: dict) -> dict:
     return env
 
 
+def kill_tree(pid: int) -> None:
+    """End a process and, on Windows, everything it started."""
+    with contextlib.suppress(ProcessLookupError):  # already gone, as Popen.kill treats it
+        subprocess.run(["taskkill", "/T", "/F", "/PID", f"{pid}"], capture_output=True) if os.name == "nt" else os.kill(pid, 9)
+
+
+def spawn_detached(argv: list[str], cwd: Path, log: Path, extra_flags: int = 0) -> int:
+    """Start a kit process that outlives this one, its output to log; return its pid. Its hidden console is shared by its git and pytest children: no window pops up (DETACHED_PROCESS gave each child its own)."""
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | extra_flags
+    with open(log, "wb") as out:
+        return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, creationflags=flags, start_new_session=os.name != "nt", close_fds=True).pid
+
+
 def run(cmd: str, cwd: Path, extra=(), timeout=None) -> tuple[int, str]:
     """Run a configured command (no shell); return (exit code, UTF-8 output). Over timeout seconds it is killed with its children: TimeoutError. No .pyc: a same-size file swapped within a second would run stale bytecode. With `fence = true` in the main repo's forge.toml it runs fenced, or not at all: then the exit is 1, and the scratch() around it raises FenceDown."""
     try:
@@ -201,7 +209,7 @@ def run(cmd: str, cwd: Path, extra=(), timeout=None) -> tuple[int, str]:
         out = p.communicate(timeout=timeout)[0]
         return p.returncode, out
     except subprocess.TimeoutExpired:  # py.exe runs python.exe: kill the whole tree, or a child keeps the pipe open
-        subprocess.run(["taskkill", "/T", "/F", "/PID", f"{p.pid}"], capture_output=True) if os.name == "nt" else p.kill()
+        kill_tree(p.pid)
         with contextlib.suppress(subprocess.TimeoutExpired):  # v0.6.19: a child the kill missed keeps the pipe open (11-26: a probe hung 45 min)
             p.communicate(timeout=30)
         raise TimeoutError(f"{cmd} ran over {timeout:g} s") from None
@@ -532,7 +540,7 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
         return got
 
     killed = lambda key, why: f"killed under memory: {key} red on both runs ({' then '.join(memory[key])}); a rerun, not a fix round" if all(memory.get(key, [""])) else why  # noqa: E731  # v0.6.43
-    (removed, scoped), weakened = lap("test_diff", (tests_removed(repo, base, head, cfg), tests_weakened(repo, base, head, cfg)))
+    (removed, _), weakened = lap("test_diff", (tests_removed(repo, base, head, cfg), tests_weakened(repo, base, head, cfg)))
     types, tcmd, tbase = None, cfg.get("type_cmd") or "", cfg.get("type_baseline", 0)  # kit-check-runs-types: the card's own type check
     try:
         with scratch(repo, f"seam-{slug}", head) if seam else contextlib.nullcontext() as wt:  # a worktree of its own: a file done_when leaves cannot turn the seam green (a gate leans on that pass), nor one the seam leaves done_when
@@ -543,8 +551,6 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
             lap("worktree")
             head_exit = lap("property_head", twice(lambda: run(prop, wt, timeout=limit), "property_head", steps, reruns, memory)[0])
             pin_exit, pin_out = lap("pins_head", run(pins, wt, timeout=limit)) if pins else (0, "")  # v0.6.27 (R1b): the card that moves a count re-pins it, before the gate finds it
-            import_root = lap("import", run(cfg["import_cmd"], wt, timeout=limit)[1].strip().splitlines()[-1:]) if cfg["import_cmd"] else []
-            import_ok = not cfg["import_cmd"] or bool(import_root) and inside(Path(import_root[0]).resolve(), [wt.resolve()])
             types = {"head": lap("types_head", type_count(tcmd, wt, limit)), "base": None, "baseline": tbase} if tcmd else None
             lap("checkout_base", git(wt, "checkout", "-q", "--detach", "-f", base))
             if types and (types["head"] is None or types["head"] > tbase):  # kit-check-runs-types: over the baseline (or unread), main's count decides; before the card's tests go over it
@@ -566,10 +572,8 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
             reasons.append(killed("seam_head", f"seam tests fail on head (exit {seam_exit}): {cfg['seam_cmd']}" + (f"; not red on {cfg['main']}: {', '.join(sorted(seam_head - seam_main)[:5])}" if seam_head else "")))
         reasons += [f"pin tests fail on head (exit {pin_exit}): re-pin them in this card: {', '.join(sorted(pin_head - pin_main)[:5]) or ' '.join(cfg['pin_tests'])}"] if pin_exit and not (pin_head and pin_head <= pin_main) else []
         reasons += [f"test functions removed on head: {', '.join(removed[:8])}" + (f" and {len(removed) - 8} more" if len(removed) > 8 else "")] if removed else []  # v0.6.43: was the collect-only count
-        if not import_ok:
-            reasons.append(f"code imports from {import_root[:1]}, not from the card's worktree")
     except (TimeoutError, FenceDown) as exc:
-        reasons, head_exit, base_exit, import_root = ([f"timed out: {exc}" if isinstance(exc, TimeoutError) else str(exc)], None, None, [])
+        reasons, head_exit, base_exit = [f"timed out: {exc}" if isinstance(exc, TimeoutError) else str(exc)], None, None
     if claimed and git(repo, "rev-parse", claimed, check=False) != base:
         reasons.append(f"base {claimed[:12]} is not where the card left {cfg['main']} ({base[:9]})")
     changed = git(repo, "diff", "--no-renames", "--name-only", f"{base}...{head}", "--").splitlines()
@@ -595,8 +599,6 @@ def check_card(repo: Path, slug: str, base: str | None, head: str, prop: str, cf
         "under_memory": memory,  # v0.6.43: the signs of the RAM guard per rerun key
         "tests_removed": removed,
         "tests_weakened": weakened,
-        "count_scope": {"mode": "diff", "why": "def test* lines of the changed test files, base against head (v0.6.43: no collection)", "files": scoped},
-        "import_root": import_root[:1],
         "seam_red_on_main": sorted(seam_head & seam_main),  # for the nightly card: no gate runs seam picks, so main carries these until a card fixes them
         "tier": "high" if board_tier == "high" or outside or weakened else tier(repo, base, head, cfg)["tier"],  # kit-outside-paths-review: a diff outside its risk_paths, or one that weakens a test, is reviewed
         "outside_risk_paths": outside,
@@ -840,11 +842,8 @@ def advance_start(repo: Path, argv: list[str]) -> dict:
             if time.time() - old.stat().st_mtime > 86400:
                 old.unlink()
     aid = time.strftime("a%Y%m%d-%H%M%S-") + os.urandom(2).hex()
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)  # as gate.start: a hidden console, not DETACHED_PROCESS
-    with open(folder / f"{aid}.log", "wb") as log:
-        cmd = [sys.executable, str(Path(__file__).resolve()), "--repo", str(repo), "advance-run", aid, *argv]
-        proc = subprocess.Popen(cmd, cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=flags, start_new_session=os.name != "nt", close_fds=True)
-    (folder / f"{aid}.pid").write_text(str(proc.pid), encoding="utf-8")
+    pid = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--repo", str(repo), "advance-run", aid, *argv], repo, folder / f"{aid}.log")
+    (folder / f"{aid}.pid").write_text(str(pid), encoding="utf-8")
     return {"advance": aid}
 
 
@@ -859,7 +858,7 @@ def advance_stop(repo: Path, aid: str) -> dict:
     """End the detached advance and everything it started (its pytest children), so a parked card's worktree is not used after it is cleaned."""
     pid = advance_pid(repo, aid)
     if pid and alive(pid):
-        subprocess.run(["taskkill", "/T", "/F", "/PID", f"{pid}"], capture_output=True) if os.name == "nt" else os.kill(pid, 9)
+        kill_tree(pid)
     return {"advance": aid, "stopped": bool(pid) and not alive(pid)}
 
 

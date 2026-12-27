@@ -68,7 +68,7 @@ review_on = 2027-01-13
 
 [[rule]]
 id = "narrow-pytest"
-rule = "A builder's pytest call names 1 to forge.toml pytest_max_files (5) test files, or is a building card's done_when word for word. No shell command runs pytest with more than 1 xdist worker (-n 2 and up, -n auto, --numprocesses alike; 2 until v0.6.37, when two workers per builder were the measured RAM peaks of one pathfinder run): many builders share one 32 GB box with bad RAM pages (three 0x12B bugchecks 11-24..11-27). The gate's own suite runs as a subprocess, not a tool call, and keeps its -n (halved at 65% RAM since v0.6.28)."
+rule = "A builder's pytest call names 1 to 5 test files, or is a building card's done_when word for word. No shell command runs pytest with more than 1 xdist worker (-n 2 and up, -n auto, --numprocesses alike; 2 until v0.6.37, when two workers per builder were the measured RAM peaks of one pathfinder run): many builders share one 32 GB box with bad RAM pages (three 0x12B bugchecks 11-24..11-27). The gate's own suite runs as a subprocess, not a tool call, and keeps its -n (halved at 65% RAM since v0.6.28)."
 rung = "hook"
 enforced_by = "kit/guard.py:check_narrow_pytest"
 test = ["tests/test_guard.py::test_narrow_pytest_blocks", "tests/test_guard.py::test_narrow_pytest_allows_neighbour"]

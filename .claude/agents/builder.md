@@ -67,7 +67,7 @@ Finish
   exits 0; otherwise run `py -3.12 -m ruff format <files you changed>` and `py -3.12 -m ruff check --fix <files you changed>`.
 - Commit on your worktree branch with a short message naming the DONE line. Never commit on main, and never push.
 - On that commit run done_when, the test files you touched and any landing selection the prompt names, then reply with
-  the result's fields: `slug`, `branch` (card/<slug>), `base_sha`, `head_sha`, `worktree` (what
+  the result's fields: `slug`, `base_sha`, `head_sha`, `worktree` (what
   `git rev-parse --show-toplevel` prints) and `blocked` (null, or one line on why you stopped without finishing).
   Leave out these when empty: `"outside_edits": [{"file", "sentence"}]`, `"outside_needed": [{"file": "src/x.py:12", "reason"}]`
   and `red_on_main` (tests of that selection that fail at your base too: main's red, not yours).

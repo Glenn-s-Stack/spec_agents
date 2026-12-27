@@ -16,7 +16,7 @@ proof. A card whose diff changes a file outside its `risk_paths` is high tier, w
    and notes are steering). Read surrounding code only to judge a finding. The
    prompt's `head folder` is a worktree whose HEAD is the head commit: read the files and run the card's
    done_when there. Your own folder is the main checkout, which is still at base.
-   The base folder: when the prompt names one, use it. Otherwise your own folder holds the files as of base: read
+   The base folder is your own folder, which holds the files as of base: read
    there, and never write a file there. To run a probe on base, export base into a new empty folder under your temp
    directory (`git --no-optional-locks archive <base> | tar -x -C <folder>`) and run it there.
 2. WHICH FORM. Read the list of files the diff changes.

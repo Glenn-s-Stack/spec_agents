@@ -2,7 +2,7 @@
 
 py -3.12 kit/board.py add --slug S --goal "DONE line" --property P --done-when CMD [--risk-path P ...] [--tier T]
 py -3.12 kit/board.py move SLUG COLUMN [--note TEXT] [--set KEY=VALUE ...] [--reason TEXT [--finding TEXT ...]] | list [--status COLUMN]
-py -3.12 kit/board.py stats [--since DATE] | sync   (sync starts a run: ledger cards to done, stranded ones to ready; a checked card not yet gated stays for the gate, one a live gate holds, or a finished one names, stays for the loop to adopt) | show SLUG (the text a builder reads)
+py -3.12 kit/board.py stats [--since DATE] | sync   (sync starts a run: ledger cards to done, stranded ones to ready; a checked card not yet gated stays for the gate, one a live gate holds, or a finished one names, stays for the loop to adopt) | show SLUG (the text a builder reads) | queue [--max N] [--start --token T] (what may be built now; --start asks the brake and starts it, once per token)
 A move from backlog or needs_you to ready first runs the card's done_when on main (with card/<slug>'s tests laid over it, as close.py check does) and refuses when it already passes; --force skips that and notes it.
 Each prints one JSON object (all but list and stats under BUDGET characters, see fit). --set keeps run fields on the card (base_sha, rounds, launches, first_pass, review).
 Without --tier a card is high if a risk path matches forge.toml's high_risk; low starts in ready, high in needs_you."""
@@ -158,7 +158,6 @@ def add(repo: Path, a) -> dict:
 
 
 RED_CARDS = 3  # v0.6.45: red cards (a card with `reds`: the main reds it repairs) open at once; the rest wait for the next recheck
-RED_FRESH_H = 4  # hours after its last sighting that a red can still hold the queue
 CLOSED = "closed by sync: its tests pass on main again, nothing merged"
 RED_NOTE = "kind: main red. Boarded by the gate: these tests fail alone on main {base}, first seen {seen}. Read the failure first. Repair what broke; change a test only where a merged card meant the new behaviour, and never make a check weaker. A whole-tree guard: change the file it names, not the guard. A fix that is a person's choice: park with the question."
 
@@ -194,7 +193,7 @@ def board_reds(repo: Path, red, base: str) -> list[str]:
             # passed on main, now red again: the same card, for a person (a test that comes and goes must not launch a builder each time)
             back = next((c for c in cards if c["status"] == "done" and CLOSED in c["notes"] and set(ids) & set(c.get("reds") or ())), None)
             if back:
-                for k in ("excused", "started", "work_min", "released", "released_first"):  # its first life's: an old excuse does not cover a new red
+                for k in ("started", "work_min", "released", "released_first"):  # its first life's
                     back.pop(k, None)
                 back.update(card, status="needs_you", notes=f"{note}\nparked: red on main again at {base[:9]} after it passed there: it comes and goes")
                 new.append(back["slug"])
@@ -208,17 +207,6 @@ def board_reds(repo: Path, red, base: str) -> list[str]:
                 _release(cards[-1])
             new.append(slug)
     return new
-
-
-def overdue(repo: Path, cards: list[dict], cfg: dict) -> list[str]:
-    """v0.6.45: with forge.toml red_hold_h set, the main reds listed longer than that which an open red card names. The hold ends when that card lands, the tests pass on main, a person sets `excused=WHY` on the card (board.py move SLUG COLUMN --set), or no gate saw the red for RED_FRESH_H and its card is not being built: a held line runs no gate, so a red repaired by hand would hold it for ever. A parked red so lets one round through about every RED_FRESH_H, whose gate looks again."""
-    if not cfg["red_hold_h"]:
-        return []
-    now_, seen = datetime.datetime.now(), main_reds(repo)
-    old, fresh = ((now_ - datetime.timedelta(hours=h)).isoformat() for h in (cfg["red_hold_h"], RED_FRESH_H))
-    late = {i: str(r.get("last_seen") or "") for i, r in seen.items() if "" < str(r.get("first_seen") or "") < old}
-    live = [c for c in cards if c.get("reds") and c["status"] != "done" and not c.get("excused")]
-    return sorted({i for c in live for i in c["reds"] if i in late and (late[i] > fresh or c["status"] in ("building", "checking", "gate"))})
 
 
 def _value(text: str):  # true, false and small counts are typed; a sha or a path stays a string
@@ -253,6 +241,34 @@ def _log_park(repo: Path, card: dict, head: str, reason: str, findings) -> None:
         f.write(line.encode("utf-8", "replace"))
 
 
+def _shift(card: dict, column: str, note: str | None, sets=()) -> None:
+    """What a move writes on the card. The caller holds the board lock."""
+    if column == "building" and card["status"] == "ready":
+        card.pop("findings", None)  # a new launch: the last one's review is not its own
+        card.pop("readers", None)
+        card.pop("second_pass", None)
+    resume, _ = card.pop("resume_head", None), card.pop("resume_base", None)  # crash plan row 5: sync's offer holds for the card as sync left it; any move drops it (a parked card may be rewritten), unless `sets` gives it back
+    card.pop("batch", None)  # queue --start's token: for that launch only, any move drops it, unless `sets` (start's) gives it
+    card.update({k: v if k == "batch" else _value(v) for k, _, v in (s.partition("=") for s in sets) if k and k not in FIELDS})  # a token `true` stays text
+    if column == "building":
+        card.setdefault("started", now())  # the first build; a fix round keeps the clock running
+        card.pop("head_sha", None)  # a builder has it again: the head its check passed (close.py advance) is not its head now
+        if resume:  # offered once per tip
+            card["resume_tried"] = resume
+    if (
+        (h := card.pop("regate_head", None)) and column == "gate" and card.get("status") in ("checking", "gate")
+    ):  # v0.6.42: a gate starts on the head sync kept for it (gate.py start): only now is that head used up; any other move drops it (a driver step via needs_you uses up nothing)
+        card["regate_head" if any(s.startswith("land_tried=") for s in sets) else "regated_sha"] = h  # kit-regate-stamp-late: landOld's move lands an old gate and keeps the head; gate.py start's gate -> gate stamps it
+    if card.get("status") in ("building", "checking") and column != card["status"] and card.get("moved"):  # K4b-1: time in building (builder) or checking (review) is agent work; the workflow has no clock, so the scripts keep it
+        card["work_min"] = round(float(card.get("work_min") or 0) + max((datetime.datetime.fromisoformat(now()) - datetime.datetime.fromisoformat(card["moved"])).total_seconds(), 0) / 60, 1)
+    if column not in ("backlog", "needs_you") and card.get("status") in ("backlog", "needs_you"):
+        card["launch_base"] = card.get("launches") or 0  # an approval (to ready, or an operator step to checking or gate): the cap of 3 counts launches from here (v0.6.13)
+        card["kill_refunds"] = 0  # and the refunds for a run cut off by its cap start again (v0.6.14)
+        if column != "done":  # closed by hand, not released
+            _release(card)
+    card.update(status=column, moved=now(), notes=f"{card['notes']}\n{note or ''}".strip())
+
+
 def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: bool = False, reason: str | None = None, findings=(), unless_held: bool = False) -> dict:
     h = str(read_json(state_dir(repo) / "checks" / f"{slug}.json", {}).get("head_sha") or "") if column == "needs_you" else ""
     if h and not ok(repo, "merge-base", "--is-ancestor", h, f"card/{slug}") and ok(repo, "tag", "-f", f"parked/{slug}-{h[:9]}", h):
@@ -272,29 +288,7 @@ def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: b
             return card
         if column == "needs_you" and reason is not None:
             _log_park(repo, card, h, reason, findings)
-        if column == "building" and card["status"] == "ready":
-            card.pop("findings", None)  # a new launch: the last one's review is not its own
-            card.pop("readers", None)
-            card.pop("second_pass", None)
-        resume, _ = card.pop("resume_head", None), card.pop("resume_base", None)  # crash plan row 5: sync's offer holds for the card as sync left it; any move drops it (a parked card may be rewritten), unless `sets` gives it back
-        card.update({k: _value(v) for k, _, v in (s.partition("=") for s in sets) if k and k not in FIELDS})
-        if column == "building":
-            card.setdefault("started", now())  # the first build; a fix round keeps the clock running
-            card.pop("head_sha", None)  # a builder has it again: the head its check passed (close.py advance) is not its head now
-            if resume:  # offered once per tip
-                card["resume_tried"] = resume
-        if (
-            (h := card.pop("regate_head", None)) and column == "gate" and card.get("status") in ("checking", "gate")
-        ):  # v0.6.42: a gate starts on the head sync kept for it (gate.py start): only now is that head used up; any other move drops it (a driver step via needs_you uses up nothing)
-            card["regate_head" if any(s.startswith("land_tried=") for s in sets) else "regated_sha"] = h  # kit-regate-stamp-late: landOld's move lands an old gate and keeps the head; gate.py start's gate -> gate stamps it
-        if card.get("status") in ("building", "checking") and column != card["status"] and card.get("moved"):  # K4b-1: time in building (builder) or checking (review) is agent work; the workflow has no clock, so the scripts keep it
-            card["work_min"] = round(float(card.get("work_min") or 0) + max((datetime.datetime.fromisoformat(now()) - datetime.datetime.fromisoformat(card["moved"])).total_seconds(), 0) / 60, 1)
-        if column not in ("backlog", "needs_you") and card.get("status") in ("backlog", "needs_you"):
-            card["launch_base"] = card.get("launches") or 0  # an approval (to ready, or an operator step to checking or gate): the cap of 3 counts launches from here (v0.6.13)
-            card["kill_refunds"] = 0  # and the refunds for a run cut off by its cap start again (v0.6.14)
-            if column != "done":  # closed by hand, not released
-                _release(card)
-        card.update(status=column, moved=now(), notes=f"{card['notes']}\n{note or ''}".strip())
+        _shift(card, column, note, sets)
     if column in ("needs_you", "ready"):  # off the line: the builder's worktree goes, card/<slug> stays (outside the lock)
         cleanup(repo, card, keep_branch=True)
     return card
@@ -399,16 +393,29 @@ def _launched(c: dict) -> int:
     return (c.get("launches") or 0) - (c.get("launch_base") or 0)
 
 
-def start(repo: Path, slugs: list[str]) -> dict:
-    """A batch's builders are about to launch: each ready card goes to building with its launch counted first, so a builder that never returns still counts. One call for the batch."""
-    by = {c["slug"]: c for c in load(repo)}
-    if bad := [s for s in slugs if by.get(s, {}).get("status") != "ready"]:
-        raise ValueError(f"not ready: {', '.join(bad)}")
+def start(repo: Path, slugs: list[str], token: str | None = None) -> dict:
+    """A batch's builders are about to launch: each ready card goes to building with its launch counted first, so a builder that never returns still counts. One call for the batch. With a token (queue --start) each card carries it as `batch`.
+    The cards move together under one board lock, which looks again that each is ready: of two calls at one moment one starts the batch, the other is refused."""
+
+    def ready(cards: list[dict]) -> dict:
+        by = {c["slug"]: c for c in cards}
+        if bad := [s for s in slugs if by.get(s, {}).get("status") != "ready"]:
+            raise ValueError(f"not ready: {', '.join(bad)}")
+        if token and any(c["status"] == "building" and c.get("batch") == token for c in cards):
+            raise ValueError(f"batch {token} is already started")
+        return by
+
+    slugs = [*dict.fromkeys(slugs)]  # a slug named twice is one launch
+    by = ready(load(repo))
     for s in slugs:  # a launch from ready is a rebuild from main: an earlier build's card/<slug> would make advance refuse the new HEAD ("not a descendant") and hand the fix round the old build (11-25: 4 cards parked). Kept as a tag, never lost.
         if tip := git(repo, "rev-parse", "-q", "--verify", f"refs/heads/card/{s}", check=False):
             git(repo, "tag", "-f", f"parked/{s}-build{by[s].get('launches') or 0}", tip, check=False)
             git(repo, "branch", "-D", f"card/{s}", check=False)
-    return {"started": {s: move(repo, s, "building", "builder started", [f"launches={(by[s].get('launches') or 0) + 1}"])["launches"] for s in slugs}}
+    with locked(repo) as cards:
+        by = ready(cards)
+        for s in slugs:
+            _shift(by[s], "building", "builder started", [f"launches={(by[s].get('launches') or 0) + 1}", *([f"batch={token}"] if token else [])])
+    return {"started": {s: by[s]["launches"] for s in slugs}}
 
 
 def _resume(repo: Path, c: dict) -> tuple[str, str]:
@@ -498,7 +505,6 @@ def plan(repo: Path, limit: int) -> dict:
         **sync(repo),
         **queue(repo, limit),
         "brake": brake(repo, scrub(os.environ), timed=True),
-        "first_effort": e if (e := str(cfg["first_effort"]).strip().lower()) in ("low", "medium", "high") else "",
         "readers": 3 if r > 3 else int(r) if r in (1, 2, 3) else 0,
         "second_pass": cfg["second_pass"] is True,  # the literal true only
         "suite_waits": max(15, int(-(-(m + 10) // 9))) if type(m) in (int, float) and 0 < m < float("inf") else 15,  # 540 s waits that cover one suite run and 10 min, rounded up
@@ -580,6 +586,45 @@ def queue(repo: Path, limit: int, wait: float = 0, skip=(), poll: float = 10) ->
     return out
 
 
+def _begun(repo: Path, token: str) -> dict | None:
+    """The answer to a repeated queue --start: the cards in building that carry the token, with the launches they were picked with; None when there is none."""
+    mine = [c for c in load(repo) if c["status"] == "building" and c.get("batch") == token]
+    return {"queue": [_sent({**c, "launches": c["launches"] - 1}) for c in mine], "waits": {}, "started": {c["slug"]: c["launches"] for c in mine}} if mine else None
+
+
+def queue_start(repo: Path, limit: int, wait: float, skip, token: str | None) -> dict:
+    """queue, the brake (asked as plan does, only when a card was picked) and, on its go, start for the picked cards that fit the reply: one call, and the same token again starts no second batch."""
+    from run_loop import brake, scrub  # run_loop imports board, so not at the top
+
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}", token or ""):
+        raise ValueError("queue --start needs --token: a letter, then at most 39 letters, digits, dashes or underscores")
+    if again := _begun(repo, token):
+        return again
+    out = {**queue(repo, limit, wait, skip), "started": {}}
+    if out["queue"]:
+        out["brake"] = brake(repo, scrub(os.environ), timed=True)
+        if out["brake"].get("go") is not True:
+            out["queue"] = []
+    out = fit({**out, "started": {c["slug"]: (c.get("launches") or 0) + 1 for c in out["queue"]}})  # before the start, with `started` at its longest: what is started is never cut from the answer
+    if not out["queue"]:
+        return out
+    try:
+        return {**out, **start(repo, [c["slug"] for c in out["queue"]], token)}
+    except ValueError:  # the wait and the brake's probe take minutes: a call with the same token may have started its batch meanwhile
+        if again := _begun(repo, token):
+            return again
+        raise
+
+
+def _sent(c: dict) -> dict:
+    """What the loop reads of a queued card (K14c); fit keeps the answer under BUDGET."""
+    return {
+        **{k: c[k] for k in ("slug", "goal", "property", "done_when", "claims", "risk_paths", "tier", "launches", "conflicts", "moved", "resume_head", "resume_base") if k in c},
+        "digest": digest(c),
+        **({"steer": s} if (s := steer(c.get("notes") or "")) else {}),
+    }
+
+
 def _garbled(c: dict) -> str:
     """Why a hand-edited card cannot be built: each field that is not the text (or, for risk_paths, the list of texts) a builder reads; "" when there is none."""
     bad, paths = [f"{k} is not a string" for k in ("goal", "property", "done_when", "notes") if not isinstance(c.get(k, ""), str)], c.get("risk_paths", [])
@@ -593,7 +638,6 @@ def _queue_once(repo: Path, limit: int, skip=()) -> dict:
     by, listed = {c["slug"]: c for c in cards}, sprint(repo)[0]
     at = dict(s.partition("@")[::2] for s in skip)  # v0.6.9: `slug@stamp` skips the card only until the board moves it after that stamp (the driver relaunched it); `slug` always
     held = lambda c: c["slug"] in at and (not at[c["slug"]] or (c.get("moved") or "") <= at[c["slug"]])  # noqa: E731
-    late = overdue(repo, cards, cfg)
     done, ready = {s for s, c in by.items() if c["status"] == "done"}, [c for c in cards if c["status"] == "ready" and (c["slug"] in listed or listed and c.get("reds")) and not held(c)]  # v0.6.45: a red card needs an open sprint, not a line in it
     waits.update({c["slug"]: f"board.toml: {why}" for c in ready if (why := _garbled(c))})
     ready = [c for c in ready if c["slug"] not in waits]
@@ -606,8 +650,6 @@ def _queue_once(repo: Path, limit: int, skip=()) -> dict:
             waits[c["slug"]] = f"launched {_launched(c)} times since its approval ({STRIKES} strikes): needs_you at the next run start"
         elif why := _blocked(c, by, done):
             waits[c["slug"]] = why
-        elif late and not c.get("reds") and c.get("ask") is not True:
-            waits[c["slug"]] = f"red on main over {cfg['red_hold_h']:g} h: {late[0]}" + f" and {len(late) - 1} more" * (len(late) > 1)
         elif hit:
             waits[c["slug"]] = f"risk_paths overlap with {hit}" + ("" if c.get("risk_paths") else " (no risk_paths: overlaps everything)")
         elif fly:
@@ -616,17 +658,7 @@ def _queue_once(repo: Path, limit: int, skip=()) -> dict:
             waits[c["slug"]] = f"max {limit} reached"
         else:
             picked.append(c)
-    return {
-        "queue": [
-            {
-                **{k: c[k] for k in ("slug", "goal", "property", "done_when", "claims", "risk_paths", "tier", "launches", "conflicts", "moved", "resume_head", "resume_base") if k in c},
-                "digest": digest(c),
-                **({"steer": s} if (s := steer(c.get("notes") or "")) else {}),
-            }
-            for c in picked
-        ],
-        "waits": waits,
-    }  # K14c: what the loop reads; fit keeps the answer under BUDGET
+    return {"queue": [_sent(c) for c in picked], "waits": waits}
 
 
 def fit(out: dict) -> dict:
@@ -738,7 +770,9 @@ def main(argv=None) -> int:
     sub.add_parser("list").add_argument("--status", choices=COLUMNS)
     sub.add_parser("start").add_argument("--slugs", nargs="+", required=True)
     sub.add_parser("sync")
-    qu = sub.add_parser("queue")
+    qu = sub.add_parser("queue", allow_abbrev=False)  # guard.py looks for the whole word --start
+    qu.add_argument("--start", action="store_true", help="ask the brake and, on its go, start the picked cards; needs --token")
+    qu.add_argument("--token", help="names this batch: the same token again answers with the cards it started, while they are in building")
     qu.add_argument("--max", type=int, default=3)
     qu.add_argument("--wait", type=float, default=0, help="seconds to wait for a card to become eligible (v0.6.4)")
     qu.add_argument("--skip", nargs="*", default=[], help="slugs never picked: the cards this run already took; slug@stamp: until moved after that stamp")
@@ -757,10 +791,10 @@ def main(argv=None) -> int:
             "start": lambda: start(repo, a.slugs),
             "stats": lambda: stats(repo, a.since, a.sprint),
             "sync": lambda: sync(repo),
-            "queue": lambda: queue(repo, a.max, a.wait, a.skip),
+            "queue": lambda: queue_start(repo, a.max, a.wait, a.skip, a.token) if a.start else queue(repo, a.max, a.wait, a.skip),
             "plan": lambda: plan(repo, a.max),
         }[a.cmd]()
-        out = out if a.cmd in ("list", "stats") else fit(out)  # v0.6.11: what the loop's runner relays (plan, queue, start, move, sync)
+        out = out if a.cmd in ("list", "stats") or a.cmd == "queue" and a.start else fit(out)  # queue --start fits its own answer; v0.6.11: what the loop's runner relays (plan, queue, start, move, sync)
     except (ValueError, KeyError, RuntimeError, OSError) as exc:  # RuntimeError: a git call failed (close.git); OSError: the board stayed locked
         out = {"error": str(exc)[: WHY * 10]}
     sys.stdout.buffer.write((json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8"))

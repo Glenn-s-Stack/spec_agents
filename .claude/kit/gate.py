@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from xml.etree import ElementTree
 
+import close
 from board import board_reds, in_gate, load, move
 from close import MEM_HALVE, TEST_FILE, alive, alone_cmd, born, cleanup, config, failed_ids, git, main_reds, matches, mem_used, merge_card, plain_folder, put, read_json, record, run, scratch, seam_env, stale, state_dir, type_count, write_synced
 from guard import repo_roots
@@ -29,6 +30,7 @@ from guard import repo_roots
 MAX_CARDS = 3
 ALONE_MAX, RECHECK_S = 20, 3600  # v0.6.12: failing ids rerun alone before a red (R4); at most hourly, the listed main reds rerun on the base (R3)
 SECONDS_TOP, XML_GATES, ROOTDIR_S = 40, 40, 120  # test files named in test_seconds; the newest gates that keep their junit-*.xml (a whole run is 3 to 5 MB); the longest wait for pytest to name its rootdir and paths
+FULL_GLOBS = ("tests/conftest.py", "pyproject.toml", ".claude/kit/*", "kit/*")  # a diff touching these (or a high_risk glob) runs the full suite even with select_cmd
 halve = lambda cmd: re.sub(r"(\s(?:-n|--numprocesses)[=\s]*)(\d+)", lambda m: f"{m[1]}{max(int(m[2]) // 2, 1)}", cmd) if (mem_used() or 0) >= MEM_HALVE else cmd  # noqa: E731  # v0.6.28: half the xdist workers on a full box; v0.6.33: named suites too
 
 
@@ -64,14 +66,10 @@ def start(repo: Path, batch: dict) -> dict:
     folder = gate_dir(repo, gate)
     folder.mkdir(parents=True)
     (folder / "batch.json").write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)  # a hidden console its git and pytest children share: no window pops up (DETACHED gave each child its own)
-    flags |= getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)  # G2-C2: started from a BELOW_NORMAL loop, the gate and its pytest run at NORMAL, ahead of the builders
-    with open(folder / "run.log", "wb") as log:
-        proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--repo", str(repo), "run", gate], cwd=repo, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=flags, start_new_session=os.name != "nt", close_fds=True
-        )
+    normal = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)  # G2-C2: started from a BELOW_NORMAL loop, the gate and its pytest run at NORMAL, ahead of the builders
+    pid = close.spawn_detached([sys.executable, str(Path(__file__).resolve()), "--repo", str(repo), "run", gate], repo, folder / "run.log", normal)
     for f in (lock, folder / "pid"):  # pid: lives() reads it, since the lock goes before the result lands
-        f.write_text(json.dumps({"gate": gate, "pid": proc.pid}), encoding="utf-8")
+        f.write_text(json.dumps({"gate": gate, "pid": pid}), encoding="utf-8")
     return {"gate": gate, "dir": str(folder)}
 
 
@@ -193,13 +191,13 @@ def type_step(wt: Path, res: dict, cfg: dict) -> list[str]:
 
 
 def pick_scope(repo: Path, wt: Path, base: str, res: dict, cfg: dict, cards: list) -> tuple[list[str], str]:
-    """select_cmd: (test files, "") to run only those, or ([], why) for the full suite. Full when the diff touches a high_risk or full_globs path, or loses a file under test_globs (deleted, renamed, moved or made a link: what it was picked for would go unrun),
+    """select_cmd: (test files, "") to run only those, or ([], why) for the full suite. Full when the diff touches a high_risk or FULL_GLOBS path, or loses a file under test_globs (deleted, renamed, moved or made a link: what it was picked for would go unrun),
     full_every selected gates passed since the last full run, the selector fails or prints FULL, nothing is selected, a card's check record cannot be read, or a tests-only card's
     batch diff holds a file that is no test_*.py under test_globs. Always adds the cards' done_when test files and the tests the diff changes."""
     raw = git(wt, "diff", "--no-renames", "--raw", "-z", base, res["tested_sha"], "--").split("\0")  # ":<old mode> <new mode> ...", path, ...: a path may hold U+2028 or U+0085
     diff, modes = raw[1::2], [m.split()[1] for m in raw[:-1:2]]
     lost = [p for p, mode in zip(diff, modes, strict=True) if matches(p, cfg["test_globs"]) and not mode.startswith("100")]  # no regular file in the tested tree; git's word, since Windows still finds the old name after a case-only rename
-    risky = sorted(p for p in diff if matches(p, [*cfg["high_risk"], *cfg["full_globs"]]))
+    risky = sorted(p for p in diff if matches(p, [*cfg["high_risk"], *FULL_GLOBS]))
     other = [p for p in diff if not (re.search(r"(^|/)test_[^/]*\.py$", p) and matches(p, cfg["test_globs"]))]  # conftest, helpers, data, product
     if lost:  # the reason must name the lost file: a *_test.py beside it is no reason of its own, and a lost one comes first
         other = sorted((p for p in other if not (TEST_FILE.search(p) and matches(p, cfg["test_globs"]))), key=lambda p: p not in lost)

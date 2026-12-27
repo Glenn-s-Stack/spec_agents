@@ -9,7 +9,6 @@ The brake reads the weekly % (planning's meter file, else the newest run log's l
 from __future__ import annotations
 
 import argparse
-import collections
 import contextlib
 import datetime
 import json
@@ -309,7 +308,7 @@ def launch(repo: Path, max_cards: int, timeout_min: float, env) -> dict:
         code, out = "no claude", str(exc)
     (state_dir(repo) / "runs").mkdir(parents=True, exist_ok=True)
     (state_dir(repo) / "runs" / began.strftime("%Y%m%d-%H%M%S.log")).write_text(out, encoding="utf-8")
-    reply, usage, tools, _ = read_stream(out)
+    reply, usage, _, _ = read_stream(out)
     by_model = {
         m: {"in": u.get("inputTokens"), "out": u.get("outputTokens"), "cache_read": u.get("cacheReadInputTokens"), "cache_create": u.get("cacheCreationInputTokens"), "cost_usd": u.get("costUSD")}
         for m, u in (reply.get("modelUsage") or {}).items()
@@ -317,7 +316,6 @@ def launch(repo: Path, max_cards: int, timeout_min: float, env) -> dict:
     } or seen_by_model(usage)
     tokens = sum(v for u in by_model.values() for k, v in u.items() if k != "cost_usd" and isinstance(v, (int, float)))
     denials = [d for d in reply.get("permission_denials") or [] if isinstance(d, dict)]
-    top = dict(sorted(collections.Counter(map(str, tools.values())).items()))
     windows, lost = read_meter(out, began, {c["slug"] for c in load(repo) if c["status"] in ("building", "checking", "gate")})  # builder minutes lost: those of the cards the run left in flight
     gate_s = sum(read_json(p, {}).get("duration_s") or 0 for p in (state_dir(repo) / "gates").glob("g*/result.json") if p.parent.name >= began.strftime("g%Y%m%d-%H%M%S"))  # the gates this run started
     return {
@@ -330,8 +328,6 @@ def launch(repo: Path, max_cards: int, timeout_min: float, env) -> dict:
         "tokens": tokens if by_model else None,
         "by_model": by_model,
         "partial": not reply,
-        "top_tools": top,
-        "top_drift": top != {"Workflow": 1},
         "denials": len(denials),
         "denied": [str(d.get("tool_name")) for d in denials[:5]],
         "stopped": stopped(str(reply.get("result") or "")),
