@@ -41,7 +41,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = REPO_ROOT / "templates" / "new_repo"
-HOME = REPO_ROOT.parent  # spec_agents and its worktrees sit beside planning/ and forge-v2/
 
 #: Files of planning/agent-task/scripts mirrored byte-for-byte into the new repo's scripts/.
 MIRRORED_SCRIPTS: tuple[str, ...] = (
@@ -57,6 +56,13 @@ _TOKEN_RE = re.compile(rb"@@[A-Z_]+@@")
 
 class GenerateError(Exception):
     """A refusal: bad input or an unusable environment. main() prints it and exits 2."""
+
+
+def find_sibling(name: str, repo_root: Path, home: Path) -> Path:
+    """The checkout `name` beside repo_root, else home/name: a worktree of spec_agents sits in
+    .claude/worktrees/, with no planning/ or forge-v2/ beside it."""
+    beside = repo_root.parent / name
+    return beside if beside.is_dir() else home / name
 
 
 def package_name(name: str) -> str:
@@ -147,8 +153,8 @@ def generate(
     temp dir is removed, so no half-built repo is left behind.
     """
     pkg = package_name(name)
-    planning = planning or HOME / "planning"
-    forge = forge or HOME / "forge-v2"
+    planning = planning or find_sibling("planning", REPO_ROOT, Path.home())
+    forge = forge or find_sibling("forge-v2", REPO_ROOT, Path.home())
     canon = planning / "agent-task"
     for needed in (
         canon / "scripts",
@@ -247,8 +253,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--dest", type=Path, required=True, help="parent directory; repo goes in DEST/NAME"
     )
-    ap.add_argument("--planning", type=Path, help="planning repo (default: sibling of spec_agents)")
-    ap.add_argument("--forge", type=Path, help="forge-v2 repo (default: sibling of spec_agents)")
+    default = "(default: beside spec_agents, else in the home folder)"
+    ap.add_argument("--planning", type=Path, help=f"planning repo {default}")
+    ap.add_argument("--forge", type=Path, help=f"forge-v2 repo {default}")
     args = ap.parse_args(argv)
     try:
         target = generate(args.name, args.dest.resolve(), planning=args.planning, forge=args.forge)
