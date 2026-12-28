@@ -35,7 +35,7 @@ Glenn's decision. Maintained only; the version is in `pyproject.toml`, the state
 **personal_os and arbiter pin a full commit** of `Glenn-s-Stack/spec_agents` in their `pyproject.toml`; planning's
 `scripts/check_stack_conformance.py` checks personal_os, and arbiter's own test checks arbiter. The older spectacular and
 photo_archive still pin the tag `v0.12.0`. A change that breaks the public surface needs a new version, a tag, and a new pin
-in personal_os and arbiter, by hand: `scripts/bump_consumers.py` only knows the old tag form.
+in personal_os and arbiter: `scripts/bump_consumers.py` points their pins at the tag's commit.
 
 ## Gates
 
