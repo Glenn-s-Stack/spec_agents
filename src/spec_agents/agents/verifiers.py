@@ -88,8 +88,8 @@ class VerifierIssue:
 class VerificationResult:
     """Aggregate of one verify() call.
 
-    ``passed`` is False iff any issue has severity at or above the
-    configured fail threshold (default ``"error"``).
+    ``passed`` is False iff a rule crashed or any issue has severity at or
+    above the configured fail threshold (default ``"error"``).
     """
 
     passed: bool
@@ -110,6 +110,20 @@ def _at_or_above(severity: str, threshold: str) -> bool:
     return _SEVERITY_RANK.get(severity, 99) >= _SEVERITY_RANK.get(threshold, 99)
 
 
+def _rule_name(rule: Any) -> str:
+    """The rule's function name. Never ``repr(rule)``: a partial's repr holds its bound data."""
+    try:
+        # type(rule), not isinstance: that reads rule.__class__, which can raise too
+        while issubclass(type(rule), partial):
+            rule = rule.func
+        name = getattr(rule, "__qualname__", None) or getattr(rule, "__name__", None)
+        if type(name) is str:
+            return name
+    except Exception:  # a rule's own attribute lookup can raise anything
+        pass
+    return type(rule).__name__
+
+
 def verify(
     *,
     rules: Sequence[Verifier],
@@ -120,7 +134,10 @@ def verify(
     Each rule returns a list of issues. An empty list means the rule had
     no complaints. Exceptions from a rule are captured as a single
     ``verifier.crash`` issue (severity ``error``) so one broken rule
-    doesn't silently swallow the whole verification.
+    doesn't silently swallow the whole verification. A crash makes
+    ``passed`` False at every ``fail_severity``. The issue and the log name
+    only the rule and the exception type, never the data or the exception's
+    text, which may hold PII.
 
     Args:
         rules: The verifiers to run. Compose with closures / partials to
@@ -142,24 +159,24 @@ def verify(
             f"unknown fail_severity {fail_severity!r}; expected one of {sorted(_SEVERITY_RANK)}"
         )
     issues: list[VerifierIssue] = []
+    crashed = False
     for rule in rules:
         try:
             issues.extend(rule())
         except Exception as exc:
+            crashed = True
+            name = _rule_name(rule)
+            error = type(exc).__name__  # never str(exc): it can quote the data
             issues.append(
                 VerifierIssue(
                     code="verifier.crash",
-                    message=f"{getattr(rule, '__name__', repr(rule))} raised: {exc}",
+                    message=f"{name} raised: {error}",
                     severity="error",
                 )
             )
-            log.warning(
-                "verifier.rule_crashed",
-                rule=getattr(rule, "__name__", repr(rule)),
-                error=str(exc),
-            )
+            log.warning("verifier.rule_crashed", rule=name, error=error)
 
-    passed = not any(_at_or_above(i.severity, fail_severity) for i in issues)
+    passed = not crashed and not any(_at_or_above(i.severity, fail_severity) for i in issues)
     return VerificationResult(passed=passed, issues=issues)
 
 
