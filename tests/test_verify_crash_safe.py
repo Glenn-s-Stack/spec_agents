@@ -93,6 +93,29 @@ def test_crash_names_the_rule_and_exception_type_only(
         assert secret not in repr(logs)
 
 
+class DictBackedRule:
+    """Callable rule whose attributes come from a config dict (missing key: KeyError)."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.__dict__["cfg"] = cfg
+
+    def __getattr__(self, name: str) -> Any:
+        return self.__dict__["cfg"][name]
+
+    def __call__(self, output: dict[str, Any]) -> list[VerifierIssue]:
+        return output["claims"]
+
+
+def test_crash_of_dict_backed_rule_is_captured() -> None:
+    kept = VerifierIssue(code="x.found", message="found")
+    with capture_logs() as logs:
+        result = verify_schema(OUTPUT, rules=[DictBackedRule({"limit": 1}), lambda _: [kept]])
+    assert result.passed is False
+    assert [i.code for i in result.issues] == ["verifier.crash", "x.found"]
+    assert result.issues[0].message == "DictBackedRule raised: KeyError"
+    assert [entry["rule"] for entry in logs] == ["DictBackedRule"]
+
+
 @pytest.mark.parametrize("threshold", SEVERITIES)
 def test_crash_fails_at_every_threshold(threshold: str) -> None:
     results = [

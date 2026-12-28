@@ -114,7 +114,10 @@ def _rule_name(rule: Any) -> str:
     """The rule's function name. Never ``repr(rule)``: a partial's repr holds its bound data."""
     while isinstance(rule, partial):
         rule = rule.func
-    name = getattr(rule, "__qualname__", None) or getattr(rule, "__name__", None)
+    try:
+        name = getattr(rule, "__qualname__", None) or getattr(rule, "__name__", None)
+    except Exception:  # a rule's own __getattr__ can raise anything
+        name = None
     return name if isinstance(name, str) else type(rule).__name__
 
 
