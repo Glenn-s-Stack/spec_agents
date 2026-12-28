@@ -66,7 +66,8 @@ def test_verify_captures_crashed_rule_as_issue() -> None:
     assert result.passed is False
     assert len(result.issues) == 1
     assert result.issues[0].code == "verifier.crash"
-    assert "boom" in result.issues[0].message
+    assert "RuntimeError" in result.issues[0].message
+    assert "boom" not in result.issues[0].message
     assert "crashy" in result.issues[0].message
 
 
