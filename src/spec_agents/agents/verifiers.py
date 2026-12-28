@@ -112,13 +112,16 @@ def _at_or_above(severity: str, threshold: str) -> bool:
 
 def _rule_name(rule: Any) -> str:
     """The rule's function name. Never ``repr(rule)``: a partial's repr holds its bound data."""
-    while isinstance(rule, partial):
-        rule = rule.func
     try:
+        # type(rule), not isinstance: that reads rule.__class__, which can raise too
+        while issubclass(type(rule), partial):
+            rule = rule.func
         name = getattr(rule, "__qualname__", None) or getattr(rule, "__name__", None)
-    except Exception:  # a rule's own __getattr__ can raise anything
-        name = None
-    return name if isinstance(name, str) else type(rule).__name__
+        if type(name) is str:
+            return name
+    except Exception:  # a rule's own attribute lookup can raise anything
+        pass
+    return type(rule).__name__
 
 
 def verify(

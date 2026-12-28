@@ -5,6 +5,7 @@ All values are invented (QX markers, 000-00-0000).
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -114,6 +115,35 @@ def test_crash_of_dict_backed_rule_is_captured() -> None:
     assert [i.code for i in result.issues] == ["verifier.crash", "x.found"]
     assert result.issues[0].message == "DictBackedRule raised: KeyError"
     assert [entry["rule"] for entry in logs] == ["DictBackedRule"]
+
+
+def dead_proxy() -> Any:
+    """A weak proxy whose rule is gone: any attribute read, even __class__, raises."""
+
+    def gone(*args: Any) -> list[VerifierIssue]:
+        return []
+
+    return weakref.proxy(gone)
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        lambda rule, clean: verify(rules=[rule, clean]),
+        lambda rule, clean: verify_schema(OUTPUT, rules=[rule, clean]),
+        lambda rule, clean: verify_evidence(OUTPUT, SOURCE, rules=[rule, clean]),
+    ],
+)
+def test_crash_of_dead_proxy_rule_is_captured(run: Callable[..., VerificationResult]) -> None:
+    kept = VerifierIssue(code="x.found", message="found")
+    rule = dead_proxy()
+    name = type(rule).__name__
+    with capture_logs() as logs:
+        result = run(rule, lambda *_: [kept])
+    assert result.passed is False
+    assert [i.code for i in result.issues] == ["verifier.crash", "x.found"]
+    assert result.issues[0].message == f"{name} raised: ReferenceError"
+    assert [entry["rule"] for entry in logs] == [name]
 
 
 @pytest.mark.parametrize("threshold", SEVERITIES)
