@@ -75,11 +75,17 @@ def _render_badges(console, badges: Badges, Text) -> None:
     console.print(line)
 
 
+# Rich parses a bare str as markup, so ``[cached]`` would vanish and ``[/]`` raise:
+# every string of a block goes to Rich as Text.
+def _title(title: str, Text):
+    """A table title. Rich ignores ``title_style`` for a Text, so it is styled here."""
+    return Text(title, style="bold cyan") if title else None
+
+
 def _bar_table(block: BarTable, RichTable, Text, box) -> object:
     t = RichTable(
-        title=block.title,
+        title=_title(block.title, Text),
         title_justify="left",
-        title_style="bold cyan",
         box=box.SIMPLE,
         expand=False,
         pad_edge=False,
@@ -97,9 +103,9 @@ def _bar_table(block: BarTable, RichTable, Text, box) -> object:
         n = int(round(row.value / mx * _BAR_CELLS)) if row.value > 0 else 0
         style = tone(row.tone).rich if row.tone else default_style
         t.add_row(
-            row.label,
+            Text(row.label),
             Text("█" * n, style=style),
-            format_value(row.value, block.unit),
+            Text(format_value(row.value, block.unit)),
         )
     return t
 
@@ -108,7 +114,7 @@ def _note_panel(block: Note, Panel, Text) -> object:
     t = tone(block.tone)
     return Panel(
         Text(block.text, style=t.rich),
-        title=block.title,
+        title=Text(block.title) if block.title else None,
         title_align="left",
         border_style=t.rich,
         expand=False,
@@ -116,10 +122,11 @@ def _note_panel(block: Note, Panel, Text) -> object:
 
 
 def _plain_table(block: Table, RichTable) -> object:
+    from rich.text import Text
+
     t = RichTable(
-        title=block.title,
+        title=_title(block.title, Text),
         title_justify="left",
-        title_style="bold cyan",
         box=None,
         expand=False,
         pad_edge=False,
@@ -127,9 +134,9 @@ def _plain_table(block: Table, RichTable) -> object:
     for i, col in enumerate(block.columns):
         # First column is the label (dim); the rest right-justify like numbers.
         if i == 0:
-            t.add_column(col, style="dim", no_wrap=True)
+            t.add_column(Text(col), style="dim", no_wrap=True)
         else:
-            t.add_column(col, justify="right")
+            t.add_column(Text(col), justify="right")
     for row in block.rows:
-        t.add_row(*[str(c) for c in row])
+        t.add_row(*[Text(str(c)) for c in row])
     return t
