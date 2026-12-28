@@ -122,7 +122,8 @@ def _html_bartable(block: BarTable) -> str:
         out.append('<p class="cap">(none)</p>')
         out.append("</section>")
         return "\n".join(out)
-    mx = max((r.value for r in rows), default=1.0) or 1.0
+    # Floor the scale at 0: a negative one would turn negative rows into bars over 100%.
+    mx = max(0.0, *(r.value for r in rows)) or 1.0
     for row in rows:
         w = max(0.0, row.value / mx * 100.0)
         color = tone(row.tone).html_color if row.tone else default_color
