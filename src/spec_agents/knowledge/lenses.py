@@ -5,6 +5,7 @@ lens specifies a list of (doc_filename, section_header) pairs. The loader
 extracts each section from the start of its header line to the next header
 at the same or higher level (e.g., asking for `## 1.2` extracts everything
 up to the next `## ...` or `# ...`, including any `### 1.2.x` subsections).
+Lines inside a fenced code block are never headers.
 
 Header-anchored extraction is preferable to char-range because:
   - Stable across doc edits (as long as headers don't change)
@@ -38,6 +39,7 @@ USAGE:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -100,6 +102,41 @@ def _header_level(line: str) -> int:
     return n
 
 
+# An opening fence, possibly on a list item's own line ("- ```sh"). A backtick
+# fence has no backtick after the marker; with one, the line is inline code.
+_FENCE_OPEN = re.compile(r"\s*(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?!.*`)|~{3,})")
+
+
+def _fenced(lines: list[str]) -> list[bool]:
+    """Say for each line whether it belongs to a ``` or ~~~ code block.
+
+    As in CommonMark, a block ends at a line holding only the opening marker's
+    character, at least as many times, and an unclosed block runs to the end.
+    """
+    flags: list[bool] = []
+    marker = ""
+    for line in lines:
+        if marker:
+            flags.append(True)
+            stripped = line.strip()
+            if len(stripped) >= len(marker) and set(stripped) == {marker[0]}:
+                marker = ""
+        else:
+            match = _FENCE_OPEN.match(line)
+            marker = match[1] if match else ""
+            flags.append(bool(marker))
+    return flags
+
+
+def _find_header(lines: list[str], fenced: list[bool], header: str) -> int | None:
+    """Return the index of the first line outside a fence that matches `header`, or None."""
+    target = header.strip()
+    for i, line in enumerate(lines):
+        if not fenced[i] and line.strip() == target:
+            return i
+    return None
+
+
 def _extract_section(doc_path: Path, header: str) -> str:
     """Extract a section starting at the matching header until the next same-or-higher header."""
     if not doc_path.exists():
@@ -108,14 +145,9 @@ def _extract_section(doc_path: Path, header: str) -> str:
 
     text = doc_path.read_text(encoding="utf-8")
     lines = text.splitlines()
-    target = header.strip()
+    fenced = _fenced(lines)
 
-    start_idx: int | None = None
-    for i, line in enumerate(lines):
-        if line.strip() == target:
-            start_idx = i
-            break
-
+    start_idx = _find_header(lines, fenced, header)
     if start_idx is None:
         log.warning(
             "knowledge.section_not_found",
@@ -124,9 +156,11 @@ def _extract_section(doc_path: Path, header: str) -> str:
         )
         return ""
 
-    target_level = _header_level(target)
+    target_level = _header_level(header.strip())
     end_idx = len(lines)
     for j in range(start_idx + 1, len(lines)):
+        if fenced[j]:
+            continue
         line_level = _header_level(lines[j])
         if 0 < line_level <= target_level:
             end_idx = j
@@ -136,19 +170,19 @@ def _extract_section(doc_path: Path, header: str) -> str:
 
 
 def _section_present(doc_path: Path, header: str) -> bool:
-    """Return True if a line in `doc_path` matches `header` exactly (after strip).
+    """Return True if a line outside a code fence matches `header` exactly (after strip).
 
     Lightweight check used by :meth:`LensLoader.validate`. Does not log;
     the caller decides how to surface absence. Returns False on any I/O
     failure (caller treats that path as "header_missing" only after the
     separate doc-existence check has passed).
     """
-    target = header.strip()
     try:
         text = doc_path.read_text(encoding="utf-8")
     except OSError:
         return False
-    return any(line.strip() == target for line in text.splitlines())
+    lines = text.splitlines()
+    return _find_header(lines, _fenced(lines), header) is not None
 
 
 # ── LensLoader ────────────────────────────────────────────────────────────────
