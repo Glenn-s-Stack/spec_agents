@@ -74,6 +74,7 @@ class ValidationIssue:
 
     - ``"doc_missing"``  — the named doc file does not exist under ``docs_root``.
     - ``"header_missing"`` — the doc exists but no line matches the header.
+    - ``"doc_unreadable"`` — the doc exists but is not UTF-8 text.
     """
 
     lens_name: str
@@ -137,13 +138,22 @@ def _find_header(lines: list[str], fenced: list[bool], header: str) -> int | Non
     return None
 
 
+def _read_doc(doc_path: Path) -> str:
+    """Read a UTF-8 doc, without the byte-order mark some editors put first."""
+    return doc_path.read_text(encoding="utf-8-sig")
+
+
 def _extract_section(doc_path: Path, header: str) -> str:
     """Extract a section starting at the matching header until the next same-or-higher header."""
     if not doc_path.exists():
         log.warning("knowledge.doc_missing", path=str(doc_path))
         return ""
 
-    text = doc_path.read_text(encoding="utf-8")
+    try:
+        text = _read_doc(doc_path)
+    except UnicodeDecodeError as exc:
+        log.warning("knowledge.doc_unreadable", path=str(doc_path), error=str(exc))
+        return ""
     lines = text.splitlines()
     fenced = _fenced(lines)
 
@@ -175,10 +185,11 @@ def _section_present(doc_path: Path, header: str) -> bool:
     Lightweight check used by :meth:`LensLoader.validate`. Does not log;
     the caller decides how to surface absence. Returns False on any I/O
     failure (caller treats that path as "header_missing" only after the
-    separate doc-existence check has passed).
+    separate doc-existence check has passed). Raises UnicodeDecodeError when
+    the doc is not UTF-8.
     """
     try:
-        text = doc_path.read_text(encoding="utf-8")
+        text = _read_doc(doc_path)
     except OSError:
         return False
     lines = text.splitlines()
@@ -216,8 +227,9 @@ class LensLoader:
         """Return a list of sections that won't resolve under current state.
 
         Iterates every ``(lens_name, section)`` pair in declaration order
-        and checks: (a) the doc file exists under ``docs_root``, and (b) a
-        line in that doc matches the section's header exactly. Returns an
+        and checks: (a) the doc file exists under ``docs_root``, (b) it is
+        UTF-8 text, and (c) a line in that doc matches the section's header
+        exactly. Returns an
         empty list when every section resolves. Does not mutate loader
         state; safe to call from tests or operator scripts.
         """
@@ -235,13 +247,17 @@ class LensLoader:
                         )
                     )
                     continue
-                if not _section_present(doc_path, section.header):
+                try:
+                    kind = "" if _section_present(doc_path, section.header) else "header_missing"
+                except UnicodeDecodeError:
+                    kind = "doc_unreadable"
+                if kind:
                     issues.append(
                         ValidationIssue(
                             lens_name=lens_name,
                             doc=section.doc,
                             header=section.header,
-                            kind="header_missing",
+                            kind=kind,
                         )
                     )
         return issues
