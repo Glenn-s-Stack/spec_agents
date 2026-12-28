@@ -1,0 +1,10 @@
+# Driver 12-28 fault hunt
+goal = "Faults a user hits, fixed"
+opened = "2026-12-28"
+cards = [
+  "sa-lens-fence-not-header",
+  "sa-lens-reads-bom-and-other-encodings",
+  "sa-tui-rich-text-not-markup",
+  "sa-verify-crash-names-rule-fails-always",
+  "sa-tui-negative-bars",
+]
