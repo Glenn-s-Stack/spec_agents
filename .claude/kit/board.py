@@ -2,7 +2,7 @@
 
 py -3.12 kit/board.py add --slug S --goal "DONE line" --property P --done-when CMD [--risk-path P ...] [--tier T]
 py -3.12 kit/board.py move SLUG COLUMN [--note TEXT] [--set KEY=VALUE ...] [--reason TEXT [--finding TEXT ...]] | list [--status COLUMN]
-py -3.12 kit/board.py stats [--since DATE] | sync   (sync starts a run: ledger cards to done, stranded ones to ready; a checked card not yet gated stays for the gate, one a live gate holds, or a finished one names, stays for the loop to adopt) | show SLUG (the text a builder reads) | queue [--max N] [--start --token T] (what may be built now; --start asks the brake and starts it, once per token)
+py -3.12 kit/board.py stats [--since DATE] | sync   (sync starts a run: ledger cards to done, stranded ones to ready; a checked card not yet gated stays for the gate, one a live gate holds, or a finished one names, stays for the loop to adopt) | show SLUG (the text a builder reads) | queue [--max N] [--wait S [--brake]] [--start --token T] (what may be built now; --brake asks the brake before the wait; --start asks the brake and starts it, once per token)
 A move from backlog or needs_you to ready first runs the card's done_when on main (with card/<slug>'s tests laid over it, as close.py check does) and refuses when it already passes; --force skips that and notes it.
 Each prints one JSON object (all but list and stats under BUDGET characters, see fit). --set keeps run fields on the card (base_sha, rounds, launches, first_pass, review).
 Without --tier a card is high if a risk path matches forge.toml's high_risk; low starts in ready, high in needs_you."""
@@ -38,13 +38,17 @@ BARE = ("slug", "tier", "launches", "rounds", "base_sha", "head_sha", "worktree"
 LATER = 10  # regates sent bare in one answer; more stay in checking for the next run
 
 
-def digest(card: dict) -> str:
-    """What card-loop.js checks a relayed card's text against (its `digest`, the same steps; tests/test_relay_digest.py holds the two together): slug, goal, property, done_when and the risk paths (joined with U+001E) are joined with U+001F, and
-    FNV-1a 32 runs over the Unicode code points of that text (h = 0x811C9DC5; per code point h = (h xor it) * 0x01000193 mod 2^32), written as 8 hex digits."""
+def fnv(text: str) -> str:
+    """FNV-1a 32 over the Unicode code points of text (h = 0x811C9DC5; per code point h = (h xor it) * 0x01000193 mod 2^32), written as 8 hex digits: card-loop.js's `fnv`."""
     h = 0x811C9DC5
-    for ch in "\x1f".join([*(card.get(k) or "" for k in ("slug", "goal", "property", "done_when")), "\x1e".join(card.get("risk_paths") or [])]):
+    for ch in text:
         h = (h ^ ord(ch)) * 0x01000193 & 0xFFFFFFFF
     return f"{h:08x}"
+
+
+def digest(card: dict) -> str:
+    """What card-loop.js checks a relayed card's text against (its `digest`, the same steps; tests/test_relay_digest.py holds the two together): slug, goal, property, done_when and the risk paths (joined with U+001E) are joined with U+001F, and `fnv` runs over that text."""
+    return fnv("\x1f".join([*(card.get(k) or "" for k in ("slug", "goal", "property", "done_when")), "\x1e".join(card.get("risk_paths") or [])]))
 
 
 def _size(cards: list[dict], keys) -> int:
@@ -120,11 +124,11 @@ def _release(card: dict) -> None:
 
 
 def add(repo: Path, a) -> dict:
-    if not SLUG.match(a.slug):
+    if not SLUG.fullmatch(a.slug):  # match lets a final newline past the $
         raise ValueError(f"slug {a.slug!r} must be lower-case letters, digits and dashes")
     if bad := [c for c in a.claim if " == " not in c]:
         raise ValueError(f"claims are '<command> == <value>': {bad[0]!r}")
-    if bad := [s for s in a.after if not SLUG.match(s)]:
+    if bad := [s for s in a.after if not SLUG.fullmatch(s)]:
         raise ValueError(f"--after takes card slugs: {bad[0]!r}")
     a.done_when, a.claim = local(a.done_when), [*map(local, a.claim)]  # the probe runs them here
     tier = a.tier or ("high" if any(matches(p, config(repo)["high_risk"]) for p in a.risk_path) else "low")
@@ -241,13 +245,16 @@ def _log_park(repo: Path, card: dict, head: str, reason: str, findings) -> None:
         f.write(line.encode("utf-8", "replace"))
 
 
-def _shift(card: dict, column: str, note: str | None, sets=()) -> None:
-    """What a move writes on the card. The caller holds the board lock."""
+def _shift(card: dict, column: str, note: str | None, sets=(), unbuilt: bool = False) -> None:
+    """What a move writes on the card. The caller holds the board lock. `unbuilt`: no builder ran since queue --start took the card."""
     if column == "building" and card["status"] == "ready":
         card.pop("findings", None)  # a new launch: the last one's review is not its own
         card.pop("readers", None)
         card.pop("second_pass", None)
-    resume, _ = card.pop("resume_head", None), card.pop("resume_base", None)  # crash plan row 5: sync's offer holds for the card as sync left it; any move drops it (a parked card may be rewritten), unless `sets` gives it back
+    resume, base = card.pop("resume_head", None), card.pop("resume_base", None)  # crash plan row 5: sync's offer holds for the card as sync left it; any move drops it (a parked card may be rewritten), unless `sets` or `unbuilt` gives it back
+    offer = [resume, base or ""] if resume else None
+    if (kept := card.pop("offer", None) or offer) and unbuilt and column == "ready":  # `or offer`: the same move sent twice
+        card.update(resume_head=kept[0], resume_base=kept[1])
     card.pop("batch", None)  # queue --start's token: for that launch only, any move drops it, unless `sets` (start's) gives it
     card.update({k: v if k == "batch" else _value(v) for k, _, v in (s.partition("=") for s in sets) if k and k not in FIELDS})  # a token `true` stays text
     if column == "building":
@@ -255,6 +262,8 @@ def _shift(card: dict, column: str, note: str | None, sets=()) -> None:
         card.pop("head_sha", None)  # a builder has it again: the head its check passed (close.py advance) is not its head now
         if resume:  # offered once per tip
             card["resume_tried"] = resume
+            if "batch" in card:  # queue --start's: kept until the next move, for a repeat of its token and for `unbuilt`
+                card["offer"] = offer
     if (
         (h := card.pop("regate_head", None)) and column == "gate" and card.get("status") in ("checking", "gate")
     ):  # v0.6.42: a gate starts on the head sync kept for it (gate.py start): only now is that head used up; any other move drops it (a driver step via needs_you uses up nothing)
@@ -269,7 +278,7 @@ def _shift(card: dict, column: str, note: str | None, sets=()) -> None:
     card.update(status=column, moved=now(), notes=f"{card['notes']}\n{note or ''}".strip())
 
 
-def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: bool = False, reason: str | None = None, findings=(), unless_held: bool = False) -> dict:
+def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: bool = False, reason: str | None = None, findings=(), unless_held: bool = False, unbuilt: bool = False) -> dict:
     h = str(read_json(state_dir(repo) / "checks" / f"{slug}.json", {}).get("head_sha") or "") if column == "needs_you" else ""
     if h and not ok(repo, "merge-base", "--is-ancestor", h, f"card/{slug}") and ok(repo, "tag", "-f", f"parked/{slug}-{h[:9]}", h):
         note = (
@@ -288,7 +297,7 @@ def move(repo: Path, slug: str, column: str, note: str | None, sets=(), force: b
             return card
         if column == "needs_you" and reason is not None:
             _log_park(repo, card, h, reason, findings)
-        _shift(card, column, note, sets)
+        _shift(card, column, note, sets, unbuilt)
     if column in ("needs_you", "ready"):  # off the line: the builder's worktree goes, card/<slug> stays (outside the lock)
         cleanup(repo, card, keep_branch=True)
     return card
@@ -538,7 +547,7 @@ STRIKES, ASKS = 3, 2  # v0.6.9 (W17 4): launches since the last approval after w
 def park_tired(repo: Path) -> list[str]:
     """Ready cards struck STRIKES times (launches since approval, see _launched) go to needs_you with one line: the count and the last park reason (their last work stays on card/<slug>): not another build.
     Run at each run start, before the queue; mid-run such a card is a wait in queue(), which stays read only."""
-    tired = [c for c in load(repo) if c["status"] == "ready" and _launched(c) >= STRIKES]
+    tired = [c for c in load(repo) if c["status"] == "ready" and not _garbled(c) and _launched(c) >= STRIKES]
     for c in tired:
         last = next((x.partition("parked:")[2].strip() for x in reversed(c["notes"].splitlines()) if x.startswith("parked:") and not x.startswith("parked: launched ")), "no park recorded")  # not a strike note of its own
         move(
@@ -586,10 +595,26 @@ def queue(repo: Path, limit: int, wait: float = 0, skip=(), poll: float = 10) ->
     return out
 
 
+def _queue_cmd(repo: Path, a) -> dict:
+    if a.start and a.brake:
+        raise ValueError("queue takes --start or --brake, not both: --start asks the brake itself, after the wait")
+    return queue_start(repo, a.max, a.wait, a.skip, a.token) if a.start else (queue_brake if a.brake else queue)(repo, a.max, a.wait, a.skip)
+
+
+def queue_brake(repo: Path, limit: int, wait: float, skip=()) -> dict:
+    """The brake (asked as plan does), then on its go the queue with its wait, in one call: a no answers at once, with no card and no wait. The ask's own time counts in `wait`: its probe may take 3 minutes and the runner's tool limit is 10."""
+    from run_loop import brake, scrub  # run_loop imports board, so not at the top
+
+    deadline = time.monotonic() + wait
+    verdict = brake(repo, scrub(os.environ), timed=True)
+    out = queue(repo, limit, deadline - time.monotonic(), skip) if verdict.get("go") is True else {"queue": [], "waits": {}}
+    return {**out, "brake": verdict}
+
+
 def _begun(repo: Path, token: str) -> dict | None:
-    """The answer to a repeated queue --start: the cards in building that carry the token, with the launches they were picked with; None when there is none."""
+    """The answer to a repeated queue --start: the cards in building that carry the token, with the launches and the resume offer they were picked with; None when there is none."""
     mine = [c for c in load(repo) if c["status"] == "building" and c.get("batch") == token]
-    return {"queue": [_sent({**c, "launches": c["launches"] - 1}) for c in mine], "waits": {}, "started": {c["slug"]: c["launches"] for c in mine}} if mine else None
+    return {"queue": [_sent({**c, **dict(zip(("resume_head", "resume_base"), c.get("offer") or (), strict=False)), "launches": c["launches"] - 1}) for c in mine], "waits": {}, "started": {c["slug"]: c["launches"] for c in mine}} if mine else None
 
 
 def queue_start(repo: Path, limit: int, wait: float, skip, token: str | None) -> dict:
@@ -626,8 +651,9 @@ def _sent(c: dict) -> dict:
 
 
 def _garbled(c: dict) -> str:
-    """Why a hand-edited card cannot be built: each field that is not the text (or, for risk_paths, the list of texts) a builder reads; "" when there is none."""
+    """Why a hand-edited card cannot be built: each field that is not the text (or, for risk_paths, the list of texts) a builder reads, or not the whole number _launched counts with; "" when there is none."""
     bad, paths = [f"{k} is not a string" for k in ("goal", "property", "done_when", "notes") if not isinstance(c.get(k, ""), str)], c.get("risk_paths", [])
+    bad += [f"{k} is not a whole number" for k in ("launches", "launch_base") if type(c.get(k, 0)) is not int]  # `--set launches=-1` stores text; a boolean is no count
     return "; ".join(bad + ["risk_paths is not a list of strings"] * (not isinstance(paths, list) or not all(isinstance(p, str) for p in paths)))
 
 
@@ -696,8 +722,17 @@ def _mean(rows: list[dict], key: str) -> float | None:
 
 
 def ledger(repo: Path, name: str = "ledger.jsonl") -> list[dict]:
-    path = state_dir(repo) / name
-    return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()] if path.exists() else []
+    path, rows = state_dir(repo) / name, []
+    for x in path.read_text(encoding="utf-8", errors="replace").split("\n") if path.exists() else []:  # not splitlines(): a row may hold U+2028
+        try:
+            found = [json.loads(x)]
+        except ValueError:  # a row a crash cut short (or left as NUL bytes) is skipped, but the next append went onto its line: a row starts at its writer's first key, text no JSON string can hold unescaped
+            found = []
+            for part in re.split(r'(?=\{"(?:card|date)": )', x):
+                with contextlib.suppress(ValueError):
+                    found.append(json.loads(part))
+        rows += [r for r in found if isinstance(r, dict)]
+    return rows
 
 
 def honest(builds: dict, done: set, agents: int | None, parked: set | None = None) -> dict:
@@ -766,12 +801,14 @@ def main(argv=None) -> int:
     m.add_argument("--finding", action="append", default=[], help="with --reason: one finding of the reviewer (repeatable)")
     m.add_argument("--force", action="store_true", help="to ready without the probe (the note says so)")
     m.add_argument("--unless-held", action="store_true", help="leave a card in needs_you or backlog as it is; the answer's status says so")
+    m.add_argument("--unbuilt", action="store_true", help="to ready: no builder ran since queue --start, so the card keeps its resume offer")
     sub.add_parser("show").add_argument("slug")
     sub.add_parser("list").add_argument("--status", choices=COLUMNS)
     sub.add_parser("start").add_argument("--slugs", nargs="+", required=True)
     sub.add_parser("sync")
-    qu = sub.add_parser("queue", allow_abbrev=False)  # guard.py looks for the whole word --start
+    qu = sub.add_parser("queue", allow_abbrev=False)  # guard.py looks for the whole words --start and --brake
     qu.add_argument("--start", action="store_true", help="ask the brake and, on its go, start the picked cards; needs --token")
+    qu.add_argument("--brake", action="store_true", help="ask the brake before the wait; its no answers at once with no card; not with --start, which asks its own")
     qu.add_argument("--token", help="names this batch: the same token again answers with the cards it started, while they are in building")
     qu.add_argument("--max", type=int, default=3)
     qu.add_argument("--wait", type=float, default=0, help="seconds to wait for a card to become eligible (v0.6.4)")
@@ -785,13 +822,13 @@ def main(argv=None) -> int:
     try:
         out = {
             "add": lambda: add(repo, a),
-            "move": lambda: move(repo, a.slug, a.column, " ".join(filter(None, [a.note, "(--force: no probe)" * a.force])) or None, a.set, a.force, a.reason, a.finding, a.unless_held),
+            "move": lambda: move(repo, a.slug, a.column, " ".join(filter(None, [a.note, "(--force: no probe)" * a.force])) or None, a.set, a.force, a.reason, a.finding, a.unless_held, a.unbuilt),
             "show": lambda: {**(c := {k: v for k, v in {c["slug"]: c for c in load(repo)}[a.slug].items() if k in TEXT}), "digest": digest(c)},
             "list": lambda: {"cards": [c for c in load(repo) if a.status in (None, c["status"])]},
             "start": lambda: start(repo, a.slugs),
             "stats": lambda: stats(repo, a.since, a.sprint),
             "sync": lambda: sync(repo),
-            "queue": lambda: queue_start(repo, a.max, a.wait, a.skip, a.token) if a.start else queue(repo, a.max, a.wait, a.skip),
+            "queue": lambda: _queue_cmd(repo, a),
             "plan": lambda: plan(repo, a.max),
         }[a.cmd]()
         out = out if a.cmd in ("list", "stats") or a.cmd == "queue" and a.start else fit(out)  # queue --start fits its own answer; v0.6.11: what the loop's runner relays (plan, queue, start, move, sync)

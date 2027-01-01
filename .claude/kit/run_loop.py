@@ -20,8 +20,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from board import _held, honest, ledger, load, park_tired, queue, sync
-from close import MEM_HOLD, MEM_RESUME, FenceDown, config, fence_env, git, mem_used, read_json, stale, state_dir, write_synced
+from board import _held, _reaches, honest, ledger, load, park_tired, queue, sync
+from close import MEM_HOLD, MEM_RESUME, FenceDown, append_rows, config, fence_env, git, mem_used, read_json, stale, state_dir, write_synced
 
 RUN_MIN = 170  # v0.6.9 (W16): the one run length, in minutes; runner.py's RUN_MIN and --max-hours default derive from it, so a longer run is this one edit
 MIN_LEFT, BUILD_S, GATES_SEEN, GRACE_MIN = (
@@ -102,8 +102,7 @@ def weekly(path: Path, now: datetime.datetime, fresh: datetime.timedelta = FRESH
 def log(repo: Path, **line) -> dict:
     line = {"date": datetime.datetime.now().isoformat(timespec="seconds"), **line}
     state_dir(repo).mkdir(parents=True, exist_ok=True)
-    with open(state_dir(repo) / "runs.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    append_rows(state_dir(repo) / "runs.jsonl", [line])
     return line
 
 
@@ -359,6 +358,12 @@ def marker(repo: Path, text: str) -> None:
         path.write_text(new, encoding="utf-8") if new else path.unlink(missing_ok=True)
 
 
+def _startable(cards: list[dict]) -> int:
+    """kit-idle-alert-skips-held-by-after: the ready cards no unfinished `after` card holds back; an `after` that never comes (no such card, itself, a cycle: board._blocked) holds nothing here, for it needs the driver."""
+    by = {c["slug"]: c for c in cards}
+    return sum(c["status"] == "ready" and not any(s in by and by[s]["status"] != "done" and not _reaches(by, s, c["slug"]) for s in c.get("after") or []) for c in cards)
+
+
 def idle_alert(repo: Path, now: datetime.datetime | None = None) -> str:
     """v0.6.12 (R6): why the line needs the driver, else "": the last run ended in an error (claude exited non-zero, or its stopped reason names a failure), or ready cards wait and no run started a card for IDLE_S. Once per cause (the run it dates from): a line in ALERT.txt. No pop-up: the driver handles it, not the operator (Glenn 12-17)."""
     now, rows = now or datetime.datetime.now(), []
@@ -370,7 +375,7 @@ def idle_alert(repo: Path, now: datetime.datetime | None = None) -> str:
     last, since = (rows or [{}])[-1], next((r["date"] for r in reversed(rows) if (r.get("measured") or {}).get("started")), rows[0]["date"] if rows else "")
     if (last.get("measured") or {}).get("end") == "error" or re.search(r"fail|threw", str(last.get("stopped") or ""), re.I):
         key, why = last["date"], f"the run that ended {last['date']} stopped: {last.get('stopped') or 'claude exit ' + str(last.get('exit'))}"
-    elif since and (ready := sum(c["status"] == "ready" for c in load(repo))) and (now - datetime.datetime.fromisoformat(since)).total_seconds() > IDLE_S:
+    elif since and (ready := _startable(load(repo))) and (now - datetime.datetime.fromisoformat(since)).total_seconds() > IDLE_S:
         key, why = since, f"{ready} ready card(s) and no card started since {since}"
     else:
         key, why = "", ""

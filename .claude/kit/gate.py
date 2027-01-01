@@ -1,6 +1,7 @@
 """Batch gate for Forge v2: merge up to 3 cards in a scratch worktree, run the full suite, find culprits.
 
 py -3.12 kit/gate.py start --slugs S [S ...] [--wait]   prints {"gate": id}; the suite runs detached; py -3.12 kit/gate.py wait GATE [--max 540]      prints the result when done (exit 0), status "lost" when its process died without one, or exit 3 if still running; GATE may be a card in gate (its gate, when the id was lost)
+py -3.12 kit/gate.py text NAME HEX   keeps one run field that is prose (review, findings, readers, second_pass) in .claude/forge/gate_text/NAME.json for `start --text NAME`: no hook that reads command text ever sees what a reviewer quoted. NAME is <slug>.<key>.<fnv of the line>, HEX the UTF-8 bytes of the line `<slug>.<key>=<value>`
 batch.json (start() writes it): {"cards": [{"slug": ..., plus ledger fields such as done, tier, worktree}]}; each card merges the head sha its last passing close.py check recorded.
 With select_cmd set (v0.6.0) result.json also holds scope ("selected" or "full"), selected (the test files) and scope_why (why full); unset, the gate is as v0.5.9.
 result.json: gate, status (green, red, empty or error), base_sha, tested_sha, included, conflicts, unchecked, failed_ids, flaky, quarantined, culprits, duration_s. close.py merge reads it; only green merges. Also named_skipped (only when a suite was skipped): [{cmd, ended}], each named suite left out because the card's check, which ended then, passed the same command on the same files (seam_passed).
@@ -23,7 +24,7 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 import close
-from board import board_reds, in_gate, load, move
+from board import board_reds, fnv, in_gate, load, move
 from close import MEM_HALVE, TEST_FILE, alive, alone_cmd, born, cleanup, config, failed_ids, git, main_reds, matches, mem_used, merge_card, plain_folder, put, read_json, record, run, scratch, seam_env, stale, state_dir, type_count, write_synced
 from guard import repo_roots
 
@@ -357,28 +358,68 @@ def brief(out: dict, ids: int = 20) -> dict:
     return res
 
 
+TEXT_NAME = re.compile(r"[a-z0-9-]+\.[a-z_]+\.[0-9a-f]{8}")  # no slash: a name never leaves gate_text
+
+
+def whole(name: str, line) -> bool:
+    """Is line the run field `<slug>.<key>=<value>` that name was made for? A copy that lost or changed a character is not."""
+    return bool(TEXT_NAME.fullmatch(name)) and isinstance(line, str) and line.startswith(name[:-9] + "=") and fnv(line) == name[-8:]
+
+
+def keep_text(repo: Path, name: str, code: str) -> dict:
+    try:
+        line = bytes.fromhex(code).decode("utf-8")
+    except ValueError:
+        line = None
+    if not whole(name, line):
+        return {"error": f"{name}: the text did not arrive whole; run the command again, character for character"}
+    put(repo, "gate_text", name, {"set": line})
+    return {"text": name}
+
+
+def refusal(known, slugs: list[str], sets: list[str]) -> str:
+    """Why start cannot gate these slugs with these --set lines, or "". Asked before any card moves: a card moved to gate with no gate is stranded there."""
+    if len(slugs) > MAX_CARDS:
+        return f"a batch holds 1 to {MAX_CARDS} cards, not {len(slugs)}"
+    bad = [f"no card {s} on the board" for s in slugs if s not in known] + [f"{s} is named twice" for s in slugs if slugs.count(s) > 1]
+    bad += [f"--set {s[:80]} is not SLUG.KEY=VALUE for a card in --slugs" for s in sets if "." not in s or s.split(".", 1)[0] not in slugs]
+    return "; ".join(dict.fromkeys(bad))
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(prog="gate.py")
     p.add_argument("--repo")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("start").add_argument("--slugs", nargs="+", required=True)
     sub.choices["start"].add_argument("--set", action="append", default=[], metavar="SLUG.KEY=VALUE")
+    sub.choices["start"].add_argument("--text", action="append", default=[], metavar="NAME", help="a run field `text` kept; one that is missing or damaged is left out, never a reason not to gate")
     sub.choices["start"].add_argument("--wait", action="store_true", help="then wait up to --max seconds, as `wait` does")
     sub.choices["start"].add_argument("--max", type=float, default=540)
     sub.add_parser("wait").add_argument("gate")
     sub.choices["wait"].add_argument("--max", type=float, default=540)
     sub.add_parser("run").add_argument("gate")
+    sub.add_parser("text").add_argument("name")
+    sub.choices["text"].add_argument("code")
     a = p.parse_args(argv)
     repo = plain_folder(a.repo) or repo_roots(Path(a.repo or ".").resolve(), os.environ)[0]
-    if a.cmd == "start":
-        was, busy = {c["slug"]: c["status"] for c in load(repo)}, running(repo)  # v0.6.46: another gate runs, so this start is refused: a checked card keeps its fields and stays in checking, its head not used up
+    if a.cmd == "start" and (why := refusal(was := {c["slug"]: c["status"] for c in load(repo)}, a.slugs, a.set)):
+        out = {"error": f"{why}; no card moved and no gate started"}
+    elif a.cmd == "start":
+        busy = running(repo)  # v0.6.46: another gate runs, so this start is refused: a checked card keeps its fields and stays in checking, its head not used up
+        a.text = [n for n in a.text if TEXT_NAME.fullmatch(n) and n.split(".", 1)[0] in a.slugs]  # any other is neither read nor deleted
+        a.set += [line for n in a.text if whole(n, line := record(repo, "gate_text", n, True).get("set"))]
         for slug in dict.fromkeys(s.split(".", 1)[0] for s in a.set):  # the cards enter the gate with their run fields
             if not busy or was[slug] == "checking":
                 move(repo, slug, "checking" if busy else "gate", "waits: another gate runs" if busy else "in the batch gate", [s.split(".", 1)[1] for s in a.set if s.startswith(slug + ".")])
+        for n in a.text:  # on the board now
+            with contextlib.suppress(OSError):
+                (state_dir(repo) / "gate_text" / f"{n}.json").unlink()
         board = {c["slug"]: {**c, "done": c["goal"]} for c in load(repo)}  # done: the card's DONE line
         out = start(repo, {"cards": [board[s] for s in a.slugs]})
         if a.wait and "gate" in out:  # one call for start and the first wait
             out = wait(repo, out["gate"], a.max) or {"gate": out["gate"], "status": "running"}
+    elif a.cmd == "text":
+        out = keep_text(repo, a.name, a.code)
     elif a.cmd == "run":
         out = run_gate(repo, a.gate)
     elif gid := a.gate if gate_dir(repo, a.gate).is_dir() else in_gate(repo, next((c for c in load(repo) if c["slug"] == a.gate), {}))[0]:
@@ -387,7 +428,7 @@ def main(argv=None) -> int:
         out = {"error": f"no gate {a.gate}, and no card of that name in one"}
     out = out if a.cmd == "run" else brief(out)
     sys.stdout.buffer.write((json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8"))
-    return 1 if "error" in out and a.cmd == "start" else 3 if out.get("status") == "running" else 0
+    return 1 if "error" in out and a.cmd in ("start", "text") else 3 if out.get("status") == "running" else 0
 
 
 if __name__ == "__main__":

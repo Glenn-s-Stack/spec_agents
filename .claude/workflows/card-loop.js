@@ -2,7 +2,7 @@ export const meta = {
   name: 'card-loop',
   description: 'Forge card loop: ready cards through build, check, review, a batch gate and merge',
   phases: [
-    { title: 'Plan', detail: 'repo check, board sync, brake per batch' },
+    { title: 'Plan', detail: 'repo check, board sync, one queue --start per batch' },
     { title: 'Build', detail: 'builder in a worktree, close.py check, review by tier, at most one fix round' },
     { title: 'Gate', detail: 'gate.py start, wait, close.py merge' },
   ],
@@ -46,6 +46,7 @@ const streak = { main: 0, gate: 0 }
 const stamp = {}, retaken = new Set(), moving = new Set()  // v0.6.9: slug -> `moved` after this run's last move of it; cards taken a second time
 let needsYou = 0
 function counted(label, phase, failedNow) {
+  if (failedNow && (label === 'queue' || label.startsWith('gate text '))) return  // `ask` sends it once more, and a second failure halts new starts: a stop here would send the cards in flight back; a gate text has its own tries, and its gate starts without it
   const k = phase === 'Gate' ? 'gate' : 'main'
   streak[k] = failedNow ? streak[k] + 1 : 0
   if (failedNow) log(`infrastructure failure: ${label} (${streak[k]} in a row)`)
@@ -58,11 +59,12 @@ const short = sha => String(sha || '').slice(0, 9), norm = p =>String(p || '').r
 const tok = v => /^[\w.\/-]{1,64}$/.test(String(v ?? ''))
 
 // The runner relays a card's text and can cross two cards' or cut one (accession 12-24: a builder got its neighbour's goal and property), so board.py sends a digest of it; board.py's `digest` states the steps, which these are.
-const digest = c => {
+const fnv = text => {
   let h = 0x811C9DC5
-  for (const ch of [c.slug, c.goal, c.property, c.done_when, (c.risk_paths || []).join('\x1e')].map(v => v ?? '').join('\x1f')) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193) >>> 0
+  for (const ch of text) h = Math.imul(h ^ ch.codePointAt(0), 0x01000193) >>> 0
   return h.toString(16).padStart(8, '0')
 }
+const digest = c => fnv([c.slug, c.goal, c.property, c.done_when, (c.risk_paths || []).join('\x1e')].map(v => v ?? '').join('\x1f'))
 const texted = c => ['goal', 'property', 'done_when'].every(k => typeof c[k] === 'string' && c[k].trim())
 const whole = c => texted(c) && (!c.risk_paths || Array.isArray(c.risk_paths)) && c.digest === digest(c)  // the text the board holds for this slug, and nothing else
 
@@ -94,7 +96,8 @@ function move(slug, column, note, sets = {}, phase = 'Build', logged = '', tries
   }).finally(() => moving.delete(slug))
 }
 // The loop's own return of a card never overrides a hold: board.py leaves a card in needs_you or backlog where it is, and its answer's status says so.
-const moveFree = (slug, column, note, sets, phase) => move(slug, column, note, sets, phase, '', 0, ' --unless-held')
+const moveFree = (slug, column, note, sets, phase, flag = '') => move(slug, column, note, sets, phase, '', 0, ` --unless-held${flag}`)
+const UNBUILT = ' --unbuilt'  // to ready, no builder started: the board gives the card back the resume offer its start kept
 const onHold = r => ['needs_you', 'backlog'].includes((r || {}).status)
 const given = new Map()  // slug -> every finding the reviewer gave in the card's present launch, for its park
 const REASON_MAX = 4000  // characters of a park's reason that reach parks.jsonl (the board's note keeps 240)
@@ -105,8 +108,8 @@ async function park(slug, reason, phase, sets = {}) {
   return null
 }
 
-async function backToReady(slug, reason, phase, sets = {}) {
-  await moveFree(slug, 'ready', reason, sets, phase)
+async function backToReady(slug, reason, phase, sets = {}, flag = '') {
+  await moveFree(slug, 'ready', reason, sets, phase, flag)
   summary.returned[slug] = reason
   return null
 }
@@ -170,7 +173,7 @@ async function measure(st, phase) {
     c = await run(`${KIT}/close.py advance-start --slug ${slug} --base ${st.base || 'main'}${head}${wt} ` +
       `--launches ${st.launches} --rounds ${st.rounds} --wait`, `${retry ? 'check again' : 'check'} ${slug}`, phase)
     const id = c && tok(c.advance) ? c.advance : undefined
-    if (c && c.ok === undefined && !c.error && !id) return { why: `close.py advance-start gave no id: ${JSON.stringify(c).slice(0, 160)}`, loose: true }
+    if (c && c.ok === undefined && !id) return { why: `close.py advance-start gave no id: ${JSON.stringify(c).slice(0, 160)}`, loose: true }
     let polls = 1
     for (; id && polls < WAITS && c && c.running && !(retry && await nearKill(slug)); polls++)
       c = await run(`${KIT}/close.py advance-wait ${id} --max 540`, `check wait ${polls + 1} ${slug}`, phase)
@@ -229,14 +232,12 @@ async function fix(st, problems, probes = []) {
   return b && st  // close.py advance records the card as checking, with these rounds and launches
 }
 
-// a resume no check has tried goes back to the board with the card (board.py move drops it otherwise)
-const kept = card => tok(card.resume_head) && tok(card.resume_base) ? { resume_head: card.resume_head, resume_base: card.resume_base } : {}
 async function stageBuild(card) {
-  // the gate chain can stop the run while board.py start moves this batch to building: no builder ran, so the card goes back to ready with its launch given back, not left in building (where it would hold back its overlaps)
-  if (summary.stopped) return backToReady(card.slug, 'run stopped before the build', 'Build', { launches: card.launches || 0, ...kept(card) })
+  // the gate chain can stop the run while board.py queue --start moves this batch to building: no builder ran, so the card goes back to ready with its launch given back, not left in building (where it would hold back its overlaps)
+  if (summary.stopped) return backToReady(card.slug, 'run stopped before the build', 'Build', { launches: card.launches || 0 }, UNBUILT)
   // crash plan row 5: board sync found a dead run's builder commits for this card (resume_head on its worktree-wf_* branch): check them, no builder; a failing check takes the usual fix round from that head
   if (tok(card.resume_head) && tok(card.resume_base)) return { card, base: card.resume_base, head: card.resume_head, rounds: 0, launches: (card.launches || 0) + 1 }
-  // board.py start already moved the batch to building and counted the launch, so a builder that never returns
+  // board.py queue --start already moved the batch to building and counted the launch, so a builder that never returns
   // (or a run killed mid-build) still counts
   const b = await builder([`Build card ${card.slug} in the repo ${REPO}. Your folder is your own worktree of it.`,
     `First run \`git merge --ff-only ${sync.main}\` to start from local main; if that fails, report it as blocked.`,
@@ -482,14 +483,30 @@ async function hasText(card) {
   return whole(card)
 }
 
+// kit-gate-start-no-prose-argv (12-27: findings that quoted `rm -rf .git` made a hook refuse their own card's gate): prose never stands on the start's command line. A script here writes no file, so gate.py text keeps each
+// one under .claude/forge, sent as the hex of its UTF-8 bytes, in which no hook finds a word; its name carries the line's fnv, so a copy the runner changed is refused and sent again. The start names the files.
+const TEXTS = { review: 240, findings: 3000, readers: 1500, second_pass: 1500 }  // the caps, `slug.key=` included
+const hex = s => encodeURIComponent(s).replace(/%(..)|(.)/g, (_, h, c) => h || c.charCodeAt(0).toString(16)).toLowerCase()
+async function gateField(slug, key, value) {  // the start's argument for one run field; '' when its text could not be kept
+  const line = q(`${slug}.${key}=${value}`, TEXTS[key] || 240).slice(1, -1).replace(/\p{Cs}/gu, '')
+  if (!TEXTS[key] && /^[\p{L}\p{N}_.:\/@+=-]+$/u.test(line)) return ` --set "${line}"`  // a number, true or false, a path with no space in it
+  const name = `${slug}.${key}.${fnv(line)}`
+  for (let i = 0; i < 3; i++) {
+    const r = await run(`${KIT}/gate.py text ${name} ${hex(line)}`, `gate text ${slug}.${key}`, 'Gate').catch(() => null)
+    if (r && r.text === name) return ` --text ${name}`
+  }
+  log(`${slug}: its ${key} could not be kept for the ledger; its gate starts without it`)
+  return ''
+}
+
 const ENDED = ['green', 'red', 'empty', 'error', 'lost']  // gate.py's own words for a gate that is over; lost: its process died without a result
 async function gateOnce(cards, conflicted, pinnable, adopted) {
   let slugs = cards.map(st => st.card.slug)
   // gate.py start moves each card to gate with the run fields its ledger line needs (first try; a regate keeps them)
-  const fields = cards.flatMap(st => Object.entries({ rounds: st.rounds, launches: st.launches,
+  const fields = adopted ? [] : await Promise.all(cards.flatMap(st => Object.entries({ rounds: st.rounds, launches: st.launches,
     first_pass: st.rounds === 0 && st.launches === 1 && !st.repaired, review: st.review, findings: st.findings, readers: st.readers, second_pass: st.second,
     worktree: st.worktree && String(st.worktree).replace(/\\/g, '/') })
-    .filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => ` --set ${q(`${st.card.slug}.${k}=${v}`, { findings: 3000, readers: 1500, second_pass: 1500 }[k] || 240)}`))
+    .filter(([, v]) => v !== undefined && v !== null && v !== '').map(([k, v]) => gateField(st.card.slug, k, v))))
   const each = async (list, fn, why) => { for (const s of list) await fn(s, why, 'Gate') }
   let last  // the gate of the first try
   for (let tries = 0; slugs.length && tries < 2; tries++) {
@@ -535,18 +552,18 @@ async function gateOnce(cards, conflicted, pinnable, adopted) {
 }
 
 phase('Plan')
-// board.py plan = sync + queue + the brake (asked again before a later batch). v0.6.6 (K14c): plan and queue ask for at most the free slots, not MAX: a runner relays the answer, and 10 cards (43 KB) broke it
-const sync = await run(`${KIT}/board.py plan --max ${Math.min(K, MAX)}`, 'plan', 'Plan')
+// board.py plan = sync + the brake that gates the work an earlier run left (regate, adopt); it is asked for no card: `ask` below picks and starts every batch
+const sync = await run(`${KIT}/board.py plan --max 0`, 'plan', 'Plan')
 if (!sync || sync.runner_error || sync.error) return { ...summary, stopped: 'board plan failed', detail: sync }
 if (!REPO || norm(sync.toplevel) !== norm(REPO)) {
   return { ...summary, stopped: `wrong repo: this session is in ${sync.toplevel}, args.repo is ${REPO || 'missing'}` }
 }
 needsYou = sync.needs_you || 0
 const WAITS = Number.isInteger(sync.suite_waits) && sync.suite_waits > 15 ? sync.suite_waits : 15  // waits of 540 s for one check or gate: board.py plan counts them from suite_timeout_min
-const pending = [], taken = [], accepted = new Set()  // taken: every launch; accepted: this run's cards accepted (then merged or not)
+const taken = [], accepted = new Set()  // taken: every launch; accepted: this run's cards accepted (then merged or not)
 // kit-ram-hold-new-starts (decision 5, 12-22): MAX counts accepted cards and those in flight, not parks; launches stop at 2 x MAX so a run whose every card parks still ends
 const room = () => Math.min(K - flight.size, MAX - new Set([...flight.keys(), ...accepted]).size, 2 * MAX - taken.length)
-// v0.6.3 (K13): a rolling builder pool. At most K cards are between board.py start and accepted, parked or returned; the moment
+// v0.6.3 (K13): a rolling builder pool. At most K cards are between their start on the board and accepted, parked or returned; the moment
 // one ends, the free slot starts the next eligible card, so no card waits for another card's build, check or review. Since v0.6.1
 // the gates are a chain, one at a time: a gate takes up to three cards accepted since the previous gate started (v0.6.15). gateWatch holds the gate
 // batches that have not ended: the loop wakes on one. board.py queue withholds a card whose risk_paths overlap a card in building, checking or gate.
@@ -558,10 +575,9 @@ const gateLater = st => {
   phase('Gate'); toGate.push(st)
   if (toGate.length === 1) queueGate()  // more than one: a gate is already queued behind the running gate and this card rides with it
 }
-// kit-gate-batch-wait (12-22: 61 of 84 pf gates carried one card): while another card is in flight, a batch waits for up to GATE_MAX cards, at most two naps of WAIT s (18 min); a brake that says no (time_stop) gates now
-const gather = async (naps = 0, nap = null) => { while (naps < 2 && toGate.length < GATE_MAX && !summary.stopped && [...flight.keys()].some(s => !toGate.some(st => st.card.slug === s))) {
-  if (!nap && ((b => !b || b.go === false)(await run(`${KIT}/run_loop.py --brake .`, 'batch brake', 'Gate').catch(() => null)))) return
-  nap = nap || run(`${KIT}/board.py queue --max 0 --wait ${WAIT}`, 'batch wait', 'Gate').catch(() => null).then(() => { nap = null, naps++ })
+// kit-gate-batch-wait (12-22: 61 of 84 pf gates carried one card): while another card is in flight, a batch waits for up to GATE_MAX cards, at most two naps of WAIT s (18 min). Each nap asks the brake before it waits: a no (time_stop) or a bad reply gates now
+const gather = async (naps = 0, nap = null, stop = false) => { while (!stop && naps < 2 && toGate.length < GATE_MAX && !summary.stopped && [...flight.keys()].some(s => !toGate.some(st => st.card.slug === s))) {
+  nap = nap || run(`${KIT}/board.py queue --max 0 --wait ${WAIT} --brake`, 'batch wait', 'Gate').catch(threw).then(r => { nap = null, naps++, stop = bad(r) || (r.brake || {}).go !== true })
   await Promise.race([nap, ...flight.values()]) } }
 const queueGate = (adopted, held) => {  // adopted: the gate board sync listed, with its cards (held); a stop or a throw leaves them in gate for the next run's sync
   const p = gates = gates.then(async () => {
@@ -628,82 +644,85 @@ if (sync.brake && sync.brake.go) {
 }
 const drain = async () => { while (rounds.size || gateWatch.size) await Promise.allSettled([...rounds, ...gateWatch]) }  // a round's card rejoins the chain: until both are empty
 const WAIT = 540  // seconds board.py queue may wait for a card to become eligible: inside the runner's 10-minute tool limit
-const threw = e => ({ error: String(e).slice(0, 160) })  // a runner that threw: halt new starts, as for a failed answer
-const ask = wait => run(`${KIT}/board.py queue --max ${room()}${wait ? ` --wait ${wait}` : ''}` +
-  (taken.length || refused.size ? ` --skip ${[...taken.map(s => stamp[s] && !retaken.has(s) ? `${s}@${stamp[s]}` : s), ...refused].join(' ')}` : ''), 'queue', 'Plan').catch(threw)  // cards this run took are not taken again, unless the driver moved one after this run's last move of it (once)
-const news = r => (r.queue || []).filter(c => whole(c) || flight.has(c.slug) || moving.has(c.slug) || refuse(c)).filter(c => !flight.has(c.slug) && !moving.has(c.slug) && (!taken.includes(c.slug) ||
-  stamp[c.slug] && !retaken.has(c.slug) && String(c.moved || '') > stamp[c.slug]))  // a retake needs a move later than this run's last one, seen when the answer arrives
-const bad = r => !r || r.runner_error || r.error; const refused = new Set(), refuse = c => {
-  const why = texted(c) ? "its text does not match the board's digest" : 'goal, property or done_when missing'
-  if (!refused.has(c.slug)) log(`${c.slug} refused: ${why} in the queue answer; it stays ready, no builder starts`)
-  refused.add(c.slug), summary.refused = { ...summary.refused, [c.slug]: why }
-  return false
-}  // v0.6.35 (11-27 pf-sb-rules-facts: the runner dropped them from a 24,040-char answer, builders got "undefined")
-let halt = null   // why no card starts any more (the brake, a failed queue or start); the cards in flight finish
-let nxt = sync
-summary.waits = nxt.waits || {}
+const threw = e => ({ error: String(e).slice(0, 160) })  // a runner that threw is a failed answer
+const holds = r => (r.queue || []).length > 0 || Object.keys(r.started || {}).length > 0
+// `again`: the second send of an ask, which the board may answer from the cards it started for that token: only that answer has cards and no brake
+const bad = (r, again) => !r || r.runner_error || r.error || holds(r) && !(r.brake ? r.brake.go === true : again)
+const refused = new Set()  // cards the board started and this run gave back: no later ask takes them
+let halt = null   // why no card starts any more (the brake, a queue that failed twice); the cards in flight finish
+let asks = 0
+// One batch in one call: board.py queue --start picks for the free slots, asks the brake and, on its go, starts what it picked. A lost answer is asked for once more with the same token, which starts
+// nothing twice; null when that is lost too (what the board had started, the next run's sync puts back). A card this run took is skipped; one that ended only until the driver moves it after this run's last move of it (once).
+async function ask(wait) {
+  const mine = new Set([...refused, ...flight.keys(), ...moving])
+  const skip = new Set([...taken.map(s => settled(s) && stamp[s] && !mine.has(s) && !retaken.has(s) ? `${s}@${stamp[s]}` : s), ...mine])
+  const max = room(), rest = `${skip.size ? ` --skip ${[...skip].join(' ')}` : ''} --start --token b${++asks}`
+  const send = waits => run(`${KIT}/board.py queue --max ${max}${waits}${rest}`, 'queue', 'Plan').catch(threw)
+  let r = await send(wait ? ` --wait ${wait}` : '')
+  if (!bad(r, false)) return r
+  log(`queue ask b${asks} failed, sent once more with its token: ${JSON.stringify(r).slice(0, 160)}`)
+  r = await send('')
+  if (!bad(r, true)) return r
+  halt = `queue failed: ${JSON.stringify(r).slice(0, 160)}`
+  return null
+}
+// Why a card the board started gets no builder here; '' when it gets one. A card taken before needs a move later than this run's last one, seen when the answer arrives.
+const unfit = (slug, c) => !c ? 'it is missing from the queue' : !texted(c) ? 'goal, property or done_when missing' : !whole(c) ? "its text does not match the board's digest"
+  : flight.has(slug) || moving.has(slug) || taken.includes(slug) && !(stamp[slug] && !retaken.has(slug) && String(c.moved || '') > stamp[slug]) ? 'this run has it in hand' : ''
+async function giveBack({ slug, launches, why }) {  // v0.6.35 (11-27 pf-sb-rules-facts: the runner dropped texts from a 24,040-char answer, builders got "undefined")
+  log(`${slug} refused: ${why} in the queue answer; it goes back to ready, no builder starts`)
+  refused.add(slug), summary.refused = { ...summary.refused, [slug]: why }
+  if (tok(slug)) await moveFree(slug, 'ready', `no builder started: ${why}`, { launches: launches > 0 ? launches - 1 : undefined }, 'Plan', UNBUILT).catch(() => null)  // lost: the next run's board sync recovers it
+}
 
 // v0.6.4 (K14): while a builder slot is free, fewer than MAX cards were taken and a card is in flight, the queue is asked with
 // --wait: board.py queue answers as soon as a ready card is eligible (a card parked, returned, landed or put back to ready by the
 // driver frees its risk_paths) or after WAIT seconds, and the loop asks again; so a card freed mid-run starts within the wait, not at
 // the next run (v0.6.3 asked only when something ended inside the run: on 2026-10-26 two slots sat idle 20 minutes beside a card the
 // driver had returned). With nothing in flight the ask does not wait: an empty queue ends the run, after a gate still running is let
-// land. Cards this run already took are skipped by the ask itself. The brake is asked once per refill. A failed queue or start halts
-// new starts and lets the cards in flight finish (stopping would send them back to ready with a launch spent). A loop that throws stops
+// land. A queue that failed twice halts new starts and lets the cards in flight finish (stopping would send them back to ready with a launch spent). A loop that throws stops
 // the run and still returns its summary; the finally awaits the cards in flight and the gates, so a gate that started is landed, not left holding its cards.
 const open = () => !summary.stopped && !halt && room() > 0  // a card may start
 let held = null, napping = null  // a RAM hold (run_loop's memory hold): no start until the brake says go; the cards in flight finish, the run goes on
 const nap = () => napping = napping || run(`${KIT}/board.py queue --max 0 --wait ${WAIT}`, 'hold wait', 'Plan').catch(() => null).then(() => { napping = null })
 try {
   for (let opening = true; ; opening = false) {
+    let more = false  // this ask started a card: with a slot free the queue may hold another, even when every one of them went back or has ended
     if (open()) {
-      if (opening) {
-        for (const [slug, why] of Object.entries(summary.waits)) log(`${slug} waits${String(why).startsWith('byte budget') ? '' : ' for a later run'}: ${why}`)  // v0.6.11: a card over the byte budget starts at the next ask
-        pending.push(...news(nxt))
-      } else if (!pending.length) {
-        nxt = await ask(flight.size ? WAIT : 0)
-        // what waits may be waiting on a gate in flight: with nothing building, let it land, then ask again
-        if (!bad(nxt) && !news(nxt).length && !flight.size && (gateWatch.size || rounds.size)) nxt = await drain().then(() => ask(0))
-        if (bad(nxt)) halt = `queue failed: ${JSON.stringify(nxt).slice(0, 160)}`
-        else {
-          const waits = nxt.waits || {}
-          for (const [slug, why] of Object.entries(waits)) if (summary.waits[slug] !== why) log(`${slug} waits: ${why}`)
-          summary.waits = waits
-          pending.push(...news(nxt))
-        }
-      }
-      if (pending.length && !halt) {
-        const brake = opening ? sync.brake : await run(`${KIT}/run_loop.py --brake .`, 'brake', 'Plan')
-        if (brake && brake.go === false && /^memory hold/.test(brake.note)) held || log(`${held = brake.note}; asked again as cards end`)
-        else if (brake && brake.go === false) halt = brake.note
-        else {
+      let r = await ask(flight.size ? WAIT : 0)
+      // what waits may be waiting on a gate in flight: with nothing building, let it land, then ask again
+      if (r && !opening && !r.brake && !holds(r) && !flight.size && (gateWatch.size || rounds.size)) r = await drain().then(() => ask(0))
+      if (r) {
+        const waits = r.waits || {}
+        for (const [slug, why] of Object.entries(waits)) if (summary.waits[slug] !== why) log(`${slug} waits${opening && !String(why).startsWith('byte budget') ? ' for a later run' : ''}: ${why}`)  // v0.6.11: a card over the byte budget starts at the next ask
+        summary.waits = waits
+        if (r.brake && r.brake.go !== true) {
+          if (/^memory hold/.test(r.brake.note)) held || log(`${held = r.brake.note}; asked again as cards end`)
+          else halt = r.brake.note || 'the brake said no'
+        } else {
           held = null
-          const group = pending.splice(0, room())
+          const all = Object.entries(r.started || {}).map(([slug, launches]) => ({ slug, launches, c: [].concat(r.queue || []).find(c => c && c.slug === slug) }))
+          for (const s of all) s.why = unfit(s.slug, s.c)
+          // the board sends queue and started in step: a queued card that `started` lacks was started too, and the relay lost it (its `launches` is the count before this start; a card never launched has none)
+          for (const c of [].concat(r.queue || [])) if (c && tok(c.slug) && !all.some(s => s.slug === c.slug) && !flight.has(c.slug) && !moving.has(c.slug)) all.push({ slug: c.slug, c, why: 'it is missing from started', launches: (c.launches ?? (whole(c) ? 0 : NaN)) + 1 })
+          const group = all.filter(s => !s.why).map(s => s.c), back = all.filter(s => s.why)
+          more = group.length > 0 || back.some(s => !refused.has(s.slug))
           for (const c of group.filter(c => taken.includes(c.slug))) {  // relaunched by the driver: its earlier park or return no longer stands
             retaken.add(c.slug)
             delete summary.parked[c.slug]
             delete summary.returned[c.slug]
           }
           taken.push(...group.map(c => c.slug))
-          const began = await run(`${KIT}/board.py start --slugs ${group.map(c => c.slug).join(' ')}`, 'start batch', 'Plan').catch(threw)
-          if (bad(began)) {
-            // board.py start checks before it moves, but a runner that fails after the command ran may have moved some: every
-            // card of the group goes back to ready, none is left in building with no builder
-            halt = `board start failed: ${JSON.stringify(began).slice(0, 160)}`
-            for (const c of group) {
-              try { await backToReady(c.slug, 'board start failed; this run started no builder for it', 'Plan', kept(c)) } catch { /* the next run's board sync recovers it */ }
-            }
-          } else {
-            log(`start: ${group.map(c => c.slug).join(', ')}`)
-            for (const c of group) startCard(c)
-          }
+          for (const c of group) startCard(c)
+          if (group.length) log(`start: ${group.map(c => c.slug).join(', ')}`)
+          await Promise.all(back.map(giveBack))
         }
       }
     }
-    const hold = held && open() && pending.length
-    if (!flight.size && !hold) break  // nothing in flight, nothing startable: the run is over
+    const hold = held && open()
+    if (!flight.size && !hold && !(more && open())) break  // nothing in flight, nothing startable: the run is over
     if (open() && !hold) continue  // a slot is still free: the next ask waits for a card to free up (the lookout), the cards in flight run meanwhile
-    await Promise.race([...flight.values(), ...gateWatch, ...rounds, ...(hold ? [nap()] : [])])  // held: a card ending or a nap, then the brake again
+    await Promise.race([...flight.values(), ...gateWatch, ...rounds, ...(hold ? [nap()] : [])])  // held: a card ending or a nap, then the ask again
   }
 } catch (e) {
   summary.stopped = summary.stopped || `loop threw: ${String(e).slice(0, 160)}`

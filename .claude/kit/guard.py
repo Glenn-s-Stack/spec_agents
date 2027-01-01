@@ -8,6 +8,8 @@ import re
 import shlex
 import subprocess
 import sys
+from functools import cache
+from itertools import pairwise
 from pathlib import Path
 
 SECRET_VARS, MAIN_BRANCHES = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_EFFORT_LEVEL"), ("main", "master")
@@ -60,9 +62,34 @@ OPEN = (".claude/worktrees",)  # the builders' own folders live under the protec
 KIT_SCRIPTS = {"close.py", "gate.py", "run_loop.py", "install.py", "runner.py"}  # the workflow's runner calls these, not builders
 KIT_MODULES, KIT_ALL = {s[:-3] for s in KIT_SCRIPTS} | {"board"}, KIT_SCRIPTS | {"board.py"}  # py -m close; run only in the exact form
 FILE_WRITERS, DATA_READERS = {"cp", "mv", "rm", "rmdir", "mkdir", "touch", "install", "rsync", "truncate", "ln", "dd"}, {"cat", "tee", "cp"}  # plain file writers: the only readers whose heredoc body is data, not a script
+FOLDER_CHANGES = {"cd", "pushd", "popd"}
+_copy = {"-t", "--target-directory", "-S", "--suffix"}
+WRITE_VALUED = {  # the options of a writer (and of git init) that take a value: it is no operand
+    **dict.fromkeys(("cp", "ln", "mv"), _copy),
+    "install": _copy | {"-m", "--mode", "-o", "--owner", "-g", "--group"},
+    # rsync: its -t is --times; --backup-dir is left out, as it is written
+    "rsync": {"-e", "--rsh", "-f", "--filter", "--exclude", "--include", "--exclude-from", "--include-from", "--files-from", "--link-dest", "--compare-dest", "--copy-dest", "-T", "--temp-dir"}
+    | {"-B", "--block-size", "-M", "--remote-option", "--rsync-path", "--password-file", "--chmod", "--chown", "--usermap", "--groupmap"}
+    | {"--max-size", "--min-size", "--max-delete", "--modify-window", "--bwlimit", "--timeout", "--contimeout", "--port", "--address", "--suffix", "--out-format"},
+    "mkdir": {"-m", "--mode"},
+    "touch": {"-r", "--reference", "-d", "--date", "-t"},
+    "truncate": {"-r", "--reference", "-s", "--size"},
+    "init": {"-b", "--initial-branch", "--template", "--separate-git-dir", "--object-format", "--ref-format"},
+}
+LEAD_VALUED = {  # programs that run the command after them, and their options that take a value
+    **dict.fromkeys(("builtin", "command", "nohup", "setsid"), set()),
+    "env": {"-u", "--unset", "-C", "--chdir"},
+    "exec": {"-a"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "--input", "-o", "--output", "-e", "--error"},
+    "sudo": {"-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir", "-R", "--chroot", "-r", "--role", "-t", "--type", "-T", "--command-timeout", "-U", "--other-user"},
+    "time": {"-o", "--output", "-f", "--format"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": {"-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P", "--max-procs", "-s", "--max-chars"},
+}
 GIT_VALUED, CARD_REFS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"}, "refs/heads/card/"
 OUTPUT_VERBS, WRAPPERS = {"diff", "log", "show", "format-patch", "shortlog"}, {"env", "command", "exec", "time", "nohup", "xargs", "timeout", "nice"}  # `--output=FILE` / `-o DIR` write a file the settings' allow rules never see
-BOARD_WRITES, PRIVILEGED = {"add", "move", "start", "sync", "plan", "--start"}, {"runner"}  # --start: board.py queue's; agent_type values trusted with the kit scripts; no agent_type is the operator's own session
+BOARD_WRITES, PRIVILEGED = {"add", "move", "start", "sync", "plan", "--start", "--brake"}, {"runner"}  # --start, --brake: board.py queue's; agent_type values trusted with the kit scripts; no agent_type is the operator's own session
 
 _assign = "|".join(SECRET_VARS)
 SECRET_SET = re.compile(
@@ -108,13 +135,15 @@ def _runs_body(before: str, after: str) -> bool:
     return any(name not in DATA_READERS for name in _readers(before, after))
 
 
-def _split(command: str) -> list[str]:
+def _split(command: str, rough: bool = True) -> list[str]:
     command = _no_heredocs(command)
     lex = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
     lex.whitespace_split = True
     try:
         return list(lex)
     except ValueError:  # unbalanced quotes: fall back to a rough split
+        if not rough:
+            raise
         return re.findall(r"[;&|()<>]+|[^\s;&|()<>]+", command)
 
 
@@ -330,6 +359,156 @@ def _shell_targets(words: list[str], here: Path):
         yield to_path(text, here) or text, read
 
 
+def _relative(text: str) -> bool:
+    return not re.match(r"[\\/~$]|[\w.@-]+:", text)  # C:/x, host:x; what `~` and `$` stand for is to_path's to judge
+
+
+@cache
+def _braces(text: str) -> tuple[str, ...]:
+    """The words a brace list that opens text stands for, in order: {C:/a,C:/b}/.git is C:/a/.git and C:/b/.git. One later in the word is left: what comes before it says whether the path is relative."""
+    depth, cuts = 0, [0]
+    for i, c in enumerate(text if text[:1] == "{" else ""):
+        depth += (c == "{") - (c == "}")
+        if not depth or c == "," and depth == 1:
+            cuts.append(i)
+        if not depth:
+            break
+    if depth or len(cuts) < 3:
+        return (text,)
+    words = [w for a, b in pairwise(cuts) for w in _braces(text[a + 1 : b] + text[cuts[-1] + 1 :])]
+    return tuple(dict.fromkeys(reversed(words)))[::-1]
+
+
+def _join(folder: str, text: str) -> str:
+    return f"{folder}/{text}" if folder and _relative(text) else text
+
+
+def _names_git(text: str) -> bool:
+    return any(re.split(r"[*?]", part)[0].lower().rstrip(". ") == ".git" for part in re.split(r"[\\/]", text))
+
+
+def _options(args: list[str], valued: set[str], stop: bool = False) -> tuple[list[tuple[str, str]], list[str]]:
+    """(options with their values, operands), read as getopt does: -t DIR, -tDIR, -at DIR, --target-directory=DIR, --targ DIR, and `--` ends the options. stop: the first operand ends them too."""
+    found, rest, it = [], [], iter(args)
+    for w in it:
+        if w == "--":
+            rest += it
+        elif w.startswith("--"):
+            name, eq, value = w.partition("=")
+            name = next((v for v in valued if v.startswith(name)), name) if name not in valued else name
+            found.append((name, value if eq or name not in valued else next(it, "")))
+        elif w.startswith("-") and len(w) > 1:
+            for k, c in enumerate(w[1:], 2):
+                takes = f"-{c}" in valued
+                found.append((f"-{c}", (w[k:] or next(it, "")) if takes else ""))
+                if takes:
+                    break
+        else:
+            rest += [w, *it] if stop else [w]
+    return found, rest
+
+
+def _lead(words: list[str]) -> list[str]:
+    """The command itself, without the shell words, assignments and wrappers before it. A GIT_DIR=x among them comes back as git's own --git-dir x."""
+    name, git_dir = "", []
+    while words:
+        name = _name(words[0])
+        if m := re.match(r"[A-Za-z_]\w*=", words[0]):
+            git_dir, words = ["--git-dir", words[0][m.end() :]] if m[0] == "GIT_DIR=" else git_dir, words[1:]
+        elif name in LEAD_VALUED:
+            found, words = _options(words[1:], LEAD_VALUED[name], stop=True)
+            if name == "command" and {("-v", ""), ("-V", "")} & {*found}:  # only looks a program up
+                return []
+            words = words[name == "timeout" :]  # its duration
+        elif words[0] in LEAD:
+            words = words[1:]
+        else:
+            break
+    return [words[0], *git_dir, *words[1:]] if words and name == "git" else words
+
+
+def _bare(words: list[str]) -> list[str]:
+    """The command itself, without its redirects either."""
+    ops = REDIRECTS | OTHER_REDIRECTS
+    gone = {j + k for j, w in enumerate(words) if w in ops for k in (0, 1)} | {j for j, w in enumerate(words[:-1]) if w.isdigit() and words[j + 1] in ops}
+    return _lead([w for j, w in enumerate(words) if j not in gone])
+
+
+def _written(words: list[str]) -> list[str]:
+    """The paths a simple command writes, creates or deletes, as typed. What it only reads (a copy's source, `<`, touch -r) is left out."""
+    out, run = [n for w, n in zip(words, words[1:], strict=False) if w in REDIRECTS or w in (">&", "<>")], _bare(words)
+    name = _name(run[0]) if run else ""
+    if name == "find" or name.startswith("-"):  # `\;` splits find's words: a second -exec begins its own
+        for j in (j for j, w in enumerate(run) if w in ("-exec", "-execdir", "-ok", "-okdir")):
+            out += _written(run[j + 1 : run.index("+", j) if "+" in run[j:] else None])
+    elif name == "git":
+        found, rest = _options(run[1:], GIT_VALUED, stop=True)
+        if rest[:1] in (["init"], ["init-db"]):
+            more, dirs = _options(rest[1:], WRITE_VALUED["init"])
+            folder = ""
+            for value in (v for o, v in found if o == "-C"):
+                folder = _join(folder, value)
+            made = _join(folder, (dirs or [""])[0])  # git enters it before it reads --git-dir, but not before --separate-git-dir
+            out += [made, *(_join(made, v) for o, v in found if o == "--git-dir"), *(_join(folder, v) for o, v in more if o == "--separate-git-dir")]
+    elif name == "dd":
+        out += [w[3:] for w in run if w.startswith("of=")]
+    elif name == "tee" or name in FILE_WRITERS:
+        found, rest = _options(run[1:], WRITE_VALUED.get(name, set()))
+        into, flags = [v for o, v in found if v and o in ("-t", "--target-directory")], {o for o, _ in found}
+        whole = name not in ("cp", "ln", "install", "rsync") or name == "install" and flags & {"-d", "--directory"} or "--remove-source-files" in flags
+        if name != "rsync" or not flags & {"-n", "--dry-run"}:
+            out += into + (rest if whole else [_braces(rest[-1])[-1]] if len(rest) > 1 and not into else [])
+    return out
+
+
+HEREDOC_START = re.compile(r"""(?<!<)<<(?!<)(-?)[ \t]*((?:'[^'\n]*'|"[^"\n]*"|\\.|[^\s;&|()<>'"\\`])+)""")  # <<EOF, <<-EOF, <<'EOF-1', <<\EOF
+NESTED = r"""\$\((?:[^()"'\\]|\\.|"(?:\\.|[^"\\])*+"|'[^']*')*+\)"""  # "$(grep "x" f)": the inner quotes do not end the outer ones
+STRING = rf"""\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|{NESTED}|[^"\\])*+"|\\."""
+TEST = rf"""(?:^|[;&|()\n]|(?<![^\s;&|()])(?:if|elif|while|until|then|else|do|!|\{{|time)\s)\s*\[\[\s(?:{STRING}|[^'"\\$]|\$(?!'))*?\s\]\](?=[\s;&|()<>]|$)"""  # [[ $a > b ]], where a command may start
+QUOTED = re.compile(rf"(?P<test>{TEST})|{STRING}|(?<![^\s;&|()])#[^\n]*", re.DOTALL)
+IN_TEST = re.compile(rf"{NESTED}|{STRING}|`[^`]*`|[<>&|]", re.DOTALL)
+
+
+def _tidy(text: str, todo: list[str]) -> str:
+    """For relative_git_write alone, so that text which only names a write is no write: heredoc bodies out, $'..' and a "..$(.. ".." ..)" made one plain word (what its $(...) runs goes to todo), a quoted operator (`grep '>' f`) and the operators of [[ ]] made `_`."""
+    out, lines, i = [], text.split("\n"), 0
+    while i < len(lines):
+        line, i, kept, at = lines[i], i + 1, "", 0
+        for m in HEREDOC_START.finditer(line):
+            end = re.sub(r"['\"]|\\(.)", r"\1", m[2])
+            stop = next((j for j in range(i, len(lines)) if (lines[j].lstrip("\t") if m[1] else lines[j]) == end), None) or next((j for j in range(i, len(lines)) if lines[j].strip() == end), None)
+            if stop is not None:  # else no heredoc: $((1<<2)), "a << b"
+                i, kept, at = stop + 1, kept + line[at : m.start()] + " ", m.end()
+        out.append(kept + line[at:])
+
+    def word(m) -> str:
+        if m["test"]:  # `>` compares there; what a $(...) in it runs is still read
+            return IN_TEST.sub(lambda n: "_" if len(n[0]) == 1 else QUOTED.sub(word, n[0]), m[0])
+        if re.fullmatch(r"""\$?(['"])[<>&|]+\1|\\[<>&|]""", m[0]):
+            return "_"
+        if m[0][0] == "$":  # $'it\'s'
+            return shlex.quote(re.sub(r"\\([\\'\"])", r"\1", m[0][2:-1]))
+        if m[0][0] == '"' and re.search(r'(?<!\\)"', m[0][1:-1]):
+            todo.extend(a or b for a, b in SUBST.findall(m[0]))
+            return shlex.quote(m[0][1:-1])
+        return m[0]
+
+    return QUOTED.sub(word, "\n".join(out))
+
+
+def relative_git_write(command: str) -> str | None:
+    """12-27 12:42: a cd failed and the `||` fallback wrote a fake sha into the real repo's refs/heads/main. Whether a cd ran is known only at run time, so a command that holds one writes into .git by an absolute path only."""
+    if ".git" not in command.lower():
+        return None
+    text = command.replace("{}", "$_")  # {} is a name find or xargs fills in, as a variable is
+    runs = [words for words, _ in _programs(re.sub(r"([;()|]|&&)(?=&?>)", r"\1 ", text), _lead, _tidy)]  # `(echo s)>x` lexes as one operator
+    if not any(_name(w) in FOLDER_CHANGES for words in runs for w in _bare(words)[:1]):
+        return None
+    if hit := next((f"'{' '.join(words)}' writes to {t}".replace("$_", "{}") for words in runs for w in _written(words) for t in _braces(w) if _relative(t) and _names_git(t)), None):
+        return f"{hit}, in .git by a relative path, in a command that changes folder: if the cd fails or is skipped it lands in another repo; write the absolute path out, or use git -C <path>"
+    return None
+
+
 def _flag(args: list[str], letters: str, longs: tuple[str, ...]) -> bool:
     """A short cluster holding one of letters (-fq), or a long option git would accept abbreviated (--forc)."""
     return any(a.startswith("--") and len(a) > 3 and any(o.startswith(a.split("=")[0]) for o in longs) or a.startswith("-") and not a.startswith("--") and set(a[1:]) & set(letters) for a in args)
@@ -425,6 +604,8 @@ def check_trust_boundary(payload, env) -> str | None:
         return None
     if (command := _command(payload)) is None:
         return None
+    if reason := relative_git_write(command):
+        return reason
     roots = None
     if agent and agent not in PRIVILEGED:  # an unquoted C:\x\.claude\kit\close.py loses its backslashes in a posix split
         for here, words in walk(command.replace("\\", "/"), cwd):
@@ -457,7 +638,7 @@ def check_trust_boundary(payload, env) -> str | None:
             if hit := next((s for s in scripts if s in KIT_SCRIPTS), None):
                 return f"a {agent} agent may not run {hit}; the workflow's runner does, from the records"
             if "board.py" in scripts and BOARD_WRITES & {w.lower() for w in words[1:]}:
-                return f"a {agent} agent may not move cards; board.py add, move, start, queue --start and sync are the runner's"
+                return f"a {agent} agent may not move cards or ask the brake; board.py add, move, start, queue --start, queue --brake and sync are the runner's"
             code = " ".join(words[j + 1] for j, w in enumerate(words[:-1]) if w == "-c" and INTERP.fullmatch(name))
             if re.search(r"\.claude[/\\]|\.git[/\\]|CLAUDE\.md", code):
                 return f"a {agent} agent may not run inline code that names .claude/, .git/ or CLAUDE.md"
@@ -519,9 +700,15 @@ LEAD = {"if", "then", "else", "elif", "do", "while", "until", "!", "sudo"}  # sh
 START_VALUED, START_SWITCH = {"d", "affinity", "node"}, re.compile(r"-(f\w*|wait|nonewwindow|passthru|loaduserprofile|usenewenvironment)")  # options of start and Start-Process: with a value, without one
 
 
-def _programs(command: str):
+def _plain(words: list[str]) -> list[str]:
+    while words and words[0] in LEAD:
+        words = words[1:]
+    return [] if words[:1] == ["command"] and words[1:2] in (["-v"], ["-V"]) else _unwrap(words)  # command -v only looks a program up
+
+
+def _programs(command: str, strip=_plain, tidy=None):
     """Yield (words, fed) for each program a command runs, fed being the words of the programs piped into it. Unlike segments() a comment ends with its line, only a shell's heredoc body is commands (a commit message is text), and the text run by
-    `bash -c`, `cmd /c`, `powershell -Command`, `"$(...)"` is judged the same way."""
+    `bash -c`, `cmd /c`, `powershell -Command`, `"$(...)"` is judged the same way. strip takes a program's lead words (sudo, env ...) off. tidy(text, todo) rewrites each text first; with it, text whose quotes do not balance is left out, not split roughly."""
     todo = [command]
 
     def heredoc(m) -> str:
@@ -543,16 +730,18 @@ def _programs(command: str):
 
     for text in todo:  # grows as it is read
         words, fed = [], []
-        for tok in [*_split(LEXEME.sub(lexeme, HEREDOC.sub(heredoc, text.replace("\v", "\n")))), ";"]:
+        text = tidy(text.replace("\v", "\n"), todo) if tidy else text.replace("\v", "\n")
+        try:
+            toks = _split(LEXEME.sub(lexeme, HEREDOC.sub(heredoc, text)), rough=not tidy)
+        except ValueError:
+            continue
+        for tok in [*toks, ";"]:
             if not tok or tok in REDIRECTS | OTHER_REDIRECTS or not set(tok) <= set(";&|()<>{}"):
                 words.append(tok)
                 continue
             if tok in ("(", ")") and words and _name(words[0]) == "wmic":  # where (name='x') delete
                 continue
-            while words and words[0] in LEAD:
-                words = words[1:]
-            words = [] if words[:1] == ["command"] and words[1:2] in (["-v"], ["-V"]) else _unwrap(words)  # command -v only looks a program up
-            if words:
+            if words := strip(words):
                 yield words, fed
                 fed = [*fed, words]
                 for j, w in enumerate(words[:-1] if _name(words[0]) in SHELLS else []):

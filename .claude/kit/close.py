@@ -7,7 +7,7 @@ py -3.12 kit/close.py advance-start (advance's flags) [--wait] [--max 540]   adv
 py -3.12 kit/close.py advance-wait ID [--max 540]   the result when done (exit 0), or {"advance": id, "running": true} (exit 3); results live in forge/advances/ID.json
 py -3.12 kit/close.py advance-stop ID   kill that advance's process tree (before its card is parked); py -3.12 kit/close.py land --slug S [--gate GATE_ID]   (green gate -> merge -> ledger -> cleanup -> done)
 (land calls merge(): a high-tier card needs an accepting review record of its tested commit) py -3.12 kit/close.py rebase --slug S   (after a gate conflict: card/S replayed onto main; check it again)
-Each prints one JSON object. Run from the target repo or pass --repo. Settings: .claude/forge.toml (see DEFAULTS). State (gates, ledger.jsonl) lives in .claude/forge/, which the target repo gitignores."""
+Each prints one JSON object; a refusal's holds "error", exit 1. Run from the target repo or pass --repo. Settings: .claude/forge.toml (see DEFAULTS). State (gates, ledger.jsonl) lives in .claude/forge/, which the target repo gitignores."""
 
 from __future__ import annotations
 
@@ -83,6 +83,16 @@ def write_synced(path: Path, text: str, newline: str | None = None) -> None:
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
+
+
+def append_rows(path: Path, rows: list[dict]) -> None:
+    """Append rows to a .jsonl state file, a line each. A last line a crash cut short stays as it is, and the first row starts on a new line."""
+    cut = False
+    with contextlib.suppress(OSError), open(path, "rb") as f:  # no file, or an empty one: nothing to end
+        f.seek(-1, os.SEEK_END)
+        cut = f.read(1) != b"\n"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n" * cut + "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
 
 
 PLAIN: set[Path] = set()  # the --repo folders that are no checkout top (plain_folder): git started in one would act on the repo around it
@@ -302,9 +312,9 @@ def scratch(repo: Path, name: str, sha: str):
 
 @contextlib.contextmanager
 def box_lock():
-    """The machine-wide test lock, held for the body (off Windows there is none, so nothing waits). v0.6.31 (11-27: three whole-suite collections at once held 6.5 GB): a named mutex the OS frees if its holder dies; v0.6.32: seam runs too; v0.6.43: the test count is gone, seam runs keep the lock."""
+    """The machine-wide test lock, held for the body (off Windows there is none, so nothing waits). v0.6.31 (11-27: three whole-suite collections at once held 6.5 GB): a named mutex the OS frees if its holder dies; v0.6.32: seam runs too; v0.6.43: the test count is gone, seam runs keep the lock. FORGE_BOX_LOCK names another mutex: only the kit's own tests set it (tests/conftest.py), so they never wait for a real seam run."""
     k = ctypes.windll.kernel32 if os.name == "nt" else None
-    lock = k and k.CreateMutexW(None, False, "Global\\forge-count-tests")
+    lock = k and k.CreateMutexW(None, False, os.environ.get("FORGE_BOX_LOCK") or "Global\\forge-count-tests")
     try:
         lock and k.WaitForSingleObject(lock, 0xFFFFFFFF)
         yield
@@ -707,14 +717,18 @@ def put(repo: Path, kind: str, slug: str, rec, text: bool = False) -> None:
     """Write a script record under forge/<kind>/: <slug>.json, or <slug>.diff for text. Synced to a temp file, then swapped in: a crash leaves the old record or the new one."""
     path = state_dir(repo) / kind / f"{slug}.{'diff' if text else 'json'}"
     path.parent.mkdir(parents=True, exist_ok=True)
-    write_synced(tmp := path.with_name(f"{path.name}.tmp"), rec if text else json.dumps(rec, ensure_ascii=False), newline="")
-    for tries in range(60, 0, -1):  # Windows refuses the swap while another process reads the record (board.py's _retry)
-        try:
-            return os.replace(tmp, path)
-        except PermissionError:
-            if tries == 1:
-                raise
-            time.sleep(0.02)
+    tmp = path.with_name(f"{path.name}.{os.urandom(8).hex()}.tmp")  # its own name: no other writer swaps it away (random: Windows' time_ns repeats for 15 ms)
+    try:
+        write_synced(tmp, rec if text else json.dumps(rec, ensure_ascii=False), newline="")
+        for tries in range(60, 0, -1):  # Windows refuses the swap while another process reads the record (board.py's _retry)
+            try:
+                return os.replace(tmp, path)
+            except PermissionError:
+                if tries == 1:
+                    raise
+                time.sleep(0.02)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def review(repo: Path, slug: str, head: str, verdict: str, blockers: int, mediums: int, model: str, tier_: str = "", round_: int = 0) -> dict:
@@ -770,13 +784,19 @@ def rebase(repo: Path, slug: str, cfg: dict) -> tuple[int, dict]:
     return 0, {"ok": True, "slug": slug, "base_sha": main, "head_sha": new}
 
 
-def check_slug(repo: Path, slug: str, base: str | None, head: str | None, cfg: dict) -> tuple[dict, dict]:
-    """check_card for a board card: the property, tier and claims come from the board. Returns (card, check)."""
-    from board import load  # board imports close, so not at the top
+def board_card(repo: Path, slug: str) -> dict:
+    """The board's card of this slug. A slug that is not on the board, or could name a path, is refused: records are files named after it."""
+    from board import SLUG, load  # board imports close, so not at the top
 
-    card = next((c for c in load(repo) if c["slug"] == slug), None)
+    card = next((c for c in load(repo) if c["slug"] == slug and SLUG.fullmatch(slug)), None)
     if card is None:
         raise SystemExit(f"no card {slug} on the board")
+    return card
+
+
+def check_slug(repo: Path, slug: str, base: str | None, head: str | None, cfg: dict) -> tuple[dict, dict]:
+    """check_card for a board card: the property, tier and claims come from the board. Returns (card, check)."""
+    card = board_card(repo, slug)
     prop, tier_, claims = card["done_when"], str(card.get("tier") or "low"), card.get("claims") or ()
     return card, check_card(repo, slug, base, head or f"card/{slug}", prop, cfg, tier_, claims, card.get("risk_paths") or ())
 
@@ -969,8 +989,7 @@ def merge(repo: Path, gate: str, cfg: dict) -> tuple[int, dict]:
     lines = [ledger_line(repo, card, res, cfg) for card in res["included"]]  # before main moves: a failure leaves main alone
     if why := fast_forward(repo, main, base, tested):
         return 1, {"merged": False, "reason": why}
-    with open(state_dir(repo) / "ledger.jsonl", "a", encoding="utf-8") as f:
-        f.writelines(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+    append_rows(state_dir(repo) / "ledger.jsonl", lines)
     errors = {}
     for card in res["included"]:  # main has moved: a failed cleanup is reported, never allowed to stop the rest
         try:
@@ -1004,12 +1023,27 @@ def main(argv=None) -> int:
         for name, flag in ((n, f) for n in names.split() for f in flags.split()):
             cmds[name].add_argument(flag, **how)
     a = p.parse_args(argv)
+    try:
+        code, out = answer(a)
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, OSError, SystemExit) as exc:
+        # a refusal is an answer too. RuntimeError: a git call failed; SystemExit: check_slug, advance_path; TypeError, AttributeError: a state file of the wrong shape
+        why = str(exc) if isinstance(exc, (RuntimeError, SystemExit)) else f"{type(exc).__name__}: {exc}"
+        code, out = 1, {"error": why, "reason": why}  # reason: what card-loop.js reads of a land
+        sys.stderr.buffer.write((" ".join(why.split()) + "\n").encode("utf-8", "replace"))
+    if out is not None:
+        sys.stdout.buffer.write((json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8", "replace"))
+    return code
+
+
+def answer(a) -> tuple[int, dict | None]:
+    """The parsed command's exit code and JSON answer; None for advance-run, whose answer is its result file."""
     repo = plain_folder(a.repo) or repo_roots(Path(a.repo or ".").resolve(), os.environ)[0]  # the main repo, even from a worktree
     cfg = config(repo)
     if a.cmd == "check":
         out = check_slug(repo, a.slug, a.base, a.head, cfg)[1]
         code = 0 if out["ok"] else 1
     elif a.cmd == "review":
+        board_card(repo, a.slug)
         code, out = 0, review(repo, a.slug, a.head, a.verdict, a.blockers, a.mediums, a.model, a.tier, a.round)
     elif a.cmd == "verdicts":
         code, out = 0, verdicts(repo, a.since)
@@ -1018,7 +1052,7 @@ def main(argv=None) -> int:
     elif a.cmd == "advance":
         code, out = advance(repo, a, cfg)
     elif a.cmd == "advance-run":
-        return advance_run(repo, a.aid, a, cfg)
+        code, out = advance_run(repo, a.aid, a, cfg), None
     elif a.cmd == "advance-stop":
         code, out = 0, advance_stop(repo, a.aid)
     elif a.cmd in ("advance-start", "advance-wait"):
@@ -1028,8 +1062,7 @@ def main(argv=None) -> int:
         code = 3 if out.get("running") else 0
     else:
         code, out = land(repo, a.slug, a.gate, cfg)
-    sys.stdout.buffer.write((json.dumps(out, ensure_ascii=False) + "\n").encode("utf-8"))
-    return code
+    return code, out
 
 
 if __name__ == "__main__":
